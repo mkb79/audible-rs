@@ -291,6 +291,11 @@ pub(super) fn is_staged_output(name: &str) -> bool {
 /// may belong to a newer encode, and the run's `request_kind` is empty when
 /// the audio target was skipped. The file name is only a last-resort format
 /// fallback.
+///
+/// `widevine_kinds` is set when the run asks for the Widevine form of the
+/// title (`--widevine`) but did not download it — it is recorded already:
+/// the source is then the recorded `.cenc` of one of these request kinds,
+/// not an aaxc of the same title.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn decrypt_item(
     ctx: &Ctx,
@@ -300,6 +305,7 @@ pub(super) async fn decrypt_item(
     downloaded: Option<&Path>,
     audio_format: Option<String>,
     request_kind: &str,
+    widevine_kinds: Option<&[String]>,
     keep_source: bool,
     force: bool,
     no_db_write: bool,
@@ -313,7 +319,7 @@ pub(super) async fn decrypt_item(
     let (audio, request_kind, recorded_format) = match downloaded {
         Some(path) => (path.to_path_buf(), request_kind.to_owned(), None),
         None if no_db_write => return Ok(None),
-        None => match recorded_audio(ctx, marketplace, asin).await {
+        None => match recorded_audio(ctx, marketplace, asin, widevine_kinds).await {
             Some(record) => (
                 PathBuf::from(&record.file_path),
                 record.request_kind,
@@ -357,6 +363,24 @@ pub(super) async fn decrypt_item(
         Some(kind @ ("mp3" | "m4a")) => {
             eprintln!("{asin}: audio is already a playable {kind} — no decryption needed");
             Ok(None)
+        }
+        // A recorded Widevine original that this run did not download: its
+        // key sidecar is on disk, so it is decrypted locally.
+        Some("cenc") => {
+            super::widevine::decrypt_recorded(
+                ctx,
+                marketplace,
+                tool,
+                asin,
+                &audio,
+                &super::download_lock_dir(ctx),
+                &format,
+                &request_kind,
+                keep_source,
+                force,
+                no_db_write,
+            )
+            .await
         }
         _ => Ok(None),
     }
@@ -572,9 +596,14 @@ pub(super) async fn decrypted_recorded(
         .any(|record| record.content_format == content_format))
 }
 
-/// The recorded `(audio, original)` download (the aaxc to decrypt) whose file
-/// still exists on disk, if any.
-async fn recorded_audio(ctx: &Ctx, marketplace: &str, asin: &str) -> Option<DownloadRecord> {
+/// The recorded `(audio, original)` download to decrypt whose file still
+/// exists on disk, if any (see [`decrypt_source`]).
+async fn recorded_audio(
+    ctx: &Ctx,
+    marketplace: &str,
+    asin: &str,
+    widevine_kinds: Option<&[String]>,
+) -> Option<DownloadRecord> {
     let db = ctx.open_library_db().await.ok()?;
     let records = db
         .download_records_variant(
@@ -585,7 +614,25 @@ async fn recorded_audio(ctx: &Ctx, marketplace: &str, asin: &str) -> Option<Down
         )
         .await
         .ok()?;
-    first_on_disk(records)
+    decrypt_source(records, widevine_kinds)
+}
+
+/// The decrypt source among the recorded originals. A run that asks for
+/// the Widevine form of the title takes the on-disk `.cenc` of one of its
+/// request kinds and nothing else; every other run follows
+/// [`first_on_disk`].
+fn decrypt_source(
+    records: Vec<DownloadRecord>,
+    widevine_kinds: Option<&[String]>,
+) -> Option<DownloadRecord> {
+    let Some(kinds) = widevine_kinds else {
+        return first_on_disk(records);
+    };
+    records.into_iter().find(|record| {
+        record.file_path.ends_with(".cenc")
+            && kinds.contains(&record.request_kind)
+            && Path::new(&record.file_path).exists()
+    })
 }
 
 /// The decrypt source among the recorded originals: the first on-disk
@@ -809,5 +856,37 @@ mod tests {
         ])
         .expect("the mp3 record");
         assert_eq!(found.file_path, mp3.display().to_string());
+    }
+
+    /// A run that asks for the Widevine form decrypts the recorded `.cenc`
+    /// of its request kinds — not the aaxc next to it, not another codec's
+    /// file, and nothing at all when that file is gone.
+    #[test]
+    fn decrypt_source_follows_a_forced_widevine_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let aaxc = dir.path().join("A1.AAX_44_128.aaxc");
+        let aac = dir.path().join("A1.AAC_44_131.cenc");
+        let xhe = dir.path().join("A1.XHE_44_137.cenc");
+        for path in [&aaxc, &aac, &xhe] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let records = || {
+            vec![
+                record(&aaxc, "AAX_44_128", "adrm-high"),
+                record(&xhe, "XHE_44_137", "widevine-xhe-high"),
+                record(&aac, "AAC_44_131", "widevine-aac-high"),
+            ]
+        };
+        let aac_kinds = vec!["widevine-aac-high".to_owned()];
+
+        // Not forced: the old rule, the aaxc wins.
+        let found = decrypt_source(records(), None).unwrap();
+        assert_eq!(found.file_path, aaxc.display().to_string());
+        // Forced: the `.cenc` of the requested kind.
+        let found = decrypt_source(records(), Some(&aac_kinds)).unwrap();
+        assert_eq!(found.file_path, aac.display().to_string());
+        // Its file is gone (`--remove-source`): nothing to decrypt.
+        std::fs::remove_file(&aac).unwrap();
+        assert!(decrypt_source(records(), Some(&aac_kinds)).is_none());
     }
 }

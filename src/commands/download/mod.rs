@@ -52,6 +52,14 @@ mod reorganize;
 pub(crate) mod request_kind;
 pub(crate) mod widevine;
 
+/// Where the cross-process locks of download destinations live (see
+/// [`crate::downloader::cenc::with_target_lock`]).
+fn download_lock_dir(ctx: &Ctx) -> std::path::PathBuf {
+    crate::session::runtime_dir(ctx)
+        .join("audible")
+        .join("download-locks")
+}
+
 use crate::naming::{base_filename, download_dir};
 pub(crate) use reorganize::{hint_reorganize, key_affects_filenames};
 

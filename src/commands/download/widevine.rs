@@ -200,8 +200,8 @@ async fn remote_track_kid(content_url: &str, expiry: &Expiry) -> Result<[u8; 16]
     cenc::track_kid(&head).context("reading the audio track's key id from the content file")
 }
 
-/// A recorded Widevine original the Widevine path works on again: a pair
-/// to repair, or a file to decrypt.
+/// A recorded Widevine original whose file/key pair the Widevine path has
+/// to repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RecordedCenc {
     /// The recorded path of the encrypted file.
@@ -211,8 +211,7 @@ pub(super) struct RecordedCenc {
 }
 
 /// Where the encrypted file of this run goes: `planned`, unless a recorded
-/// original of the same format is worked on again — that one keeps its
-/// place. The file name template or `--dir` may have changed since it was
+/// original of the same format is repaired — that one keeps its place. The file name template or `--dir` may have changed since it was
 /// downloaded, and a repair under the new name would leave the broken pair,
 /// and the record of what was decrypted from it, behind.
 fn cenc_destination(planned: PathBuf, recorded: Option<&RecordedCenc>, format: &str) -> PathBuf {
@@ -282,16 +281,24 @@ enum PairChange {
 /// wrong key. Whatever was derived from the old pair (a decrypted file's
 /// database record) is invalidated there, so a crash after the change
 /// cannot leave it standing as valid.
-async fn download_cenc_with_key<F, Fut, B, BFut>(
+///
+/// `settled` receives the finished pair and runs **while the lock is still
+/// held**: recording it, decrypting it and — with `--remove-source` —
+/// deleting it belong to the pair this call settled, and no other process
+/// may replace, decrypt or delete it in between.
+async fn download_cenc_with_key<F, Fut, B, BFut, S, SFut, T>(
     job: &CencJob<'_>,
     fetch_license_keys: F,
     before_change: B,
-) -> Result<(DownloadOutcome, PathBuf, ContentKey)>
+    settled: S,
+) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<ContentKey>>>,
     B: FnOnce(PairChange) -> BFut,
     BFut: std::future::Future<Output = Result<()>>,
+    S: FnOnce(DownloadOutcome, PathBuf, ContentKey) -> SFut,
+    SFut: std::future::Future<Output = Result<T>>,
 {
     with_target_lock(job.lock_dir, job.enc_path, || async {
         let track_kid = match job.stream.default_kid {
@@ -358,9 +365,164 @@ where
         if !on_disk {
             write_wvkey(job.wvkey_path, &key)?;
         }
-        Ok((outcome, enc_dest, key))
+        settled(outcome, enc_dest, key).await
     })
     .await
+}
+
+/// One `--decrypt` of a finished Widevine pair.
+struct PairDecrypt<'a> {
+    ctx: &'a Ctx,
+    marketplace: &'a str,
+    asin: &'a str,
+    tool: &'a Tool,
+    /// The encrypted file and its key sidecar.
+    enc: &'a Path,
+    wvkey: &'a Path,
+    /// The key of the file's audio track.
+    key: &'a ContentKey,
+    /// Extension of the decrypted file.
+    ext: &'a str,
+    format: &'a str,
+    request_kind: &'a str,
+    keep_source: bool,
+    force: bool,
+    no_db_write: bool,
+}
+
+/// Decrypts a finished pair next to its encrypted file and records the
+/// result; with `--remove-source` the pair and its record go. Returns the
+/// decrypted file and whether the source was removed — `None` when a
+/// decrypted file of this format is recorded already.
+///
+/// The caller holds the destination's lock.
+async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> {
+    let PairDecrypt {
+        ctx,
+        marketplace,
+        asin,
+        format,
+        no_db_write,
+        ..
+    } = *job;
+    if !job.force
+        && !no_db_write
+        && super::decrypt::decrypted_recorded(ctx, marketplace, asin, format).await?
+    {
+        eprintln!("{asin}: skipping decrypt — {format} already decrypted (use --force)");
+        return Ok(None);
+    }
+    // Next to the encrypted file: the name the planned path gives
+    // (`<base>.<format>.<ext>`), and the place of an earlier output when a
+    // recorded original is worked on again.
+    let out = job.enc.with_extension(job.ext);
+    let kid = hex::encode(job.key.kid);
+    let key_hex = hex::encode(&*job.key.key);
+    eprintln!(
+        "decrypting {} with {} …",
+        job.enc.display(),
+        job.tool.label()
+    );
+    super::decrypt::run_cenc(job.tool, job.enc, &kid, &key_hex, &out)
+        .await
+        .with_context(|| format!("decrypting {}", job.enc.display()))?;
+    let out_size = std::fs::metadata(&out).ok().map(|meta| meta.len());
+    super::item::record_download(
+        ctx,
+        marketplace,
+        asin,
+        None,
+        "audio",
+        format,
+        "decrypted",
+        job.request_kind,
+        &out,
+        out_size,
+        no_db_write,
+    )
+    .await?;
+
+    // `--remove-source` drops the encrypted CENC (+ key) and its record.
+    if !job.keep_source {
+        let _ = tokio::fs::remove_file(job.enc).await;
+        let _ = tokio::fs::remove_file(job.wvkey).await;
+        super::decrypt::drop_original_record(ctx, marketplace, asin, format, no_db_write).await?;
+    }
+    Ok(Some((out, !job.keep_source)))
+}
+
+/// `--decrypt` for a recorded Widevine original that this run did not
+/// download: the file and its key sidecar are on disk, so it is decrypted
+/// locally — no grant, no license, no CDM. A pair that does not fit is
+/// left alone; repairing it is the download's job.
+///
+/// Returns what [`super::decrypt::decrypt_item`] returns.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn decrypt_recorded(
+    ctx: &Ctx,
+    marketplace: &str,
+    tool: &Tool,
+    asin: &str,
+    enc: &Path,
+    lock_dir: &Path,
+    format: &str,
+    request_kind: &str,
+    keep_source: bool,
+    force: bool,
+    no_db_write: bool,
+) -> Result<Option<((String, String), bool)>> {
+    let Some(wvkey) = crate::naming::sidecar_path(enc) else {
+        return Ok(None);
+    };
+    with_target_lock(lock_dir, enc, || async {
+        // Checked under the lock: nothing changes the pair meanwhile.
+        let key = match (check_cenc_pair(enc).is_empty(), read_wvkey(&wvkey)) {
+            (true, Some(key)) => key,
+            _ => {
+                eprintln!(
+                    "{asin}: cannot decrypt {} — its key sidecar is missing or does not \
+                     fit the audio; download the title again to repair it",
+                    enc.display()
+                );
+                return Ok(None);
+            }
+        };
+        let done = decrypt_pair(&PairDecrypt {
+            ctx,
+            marketplace,
+            asin,
+            tool,
+            enc,
+            wvkey: &wvkey,
+            key: &key,
+            ext: recorded_decrypted_ext(format),
+            format,
+            request_kind,
+            keep_source,
+            force,
+            no_db_write,
+        })
+        .await?;
+        Ok(done.map(|(out, source_removed)| {
+            (
+                ("decrypted".to_owned(), out.display().to_string()),
+                source_removed,
+            )
+        }))
+    })
+    .await
+}
+
+/// Tells the user that a recorded original could not be repaired because
+/// the title is delivered differently now.
+fn note_unrepairable(asin: &str, recorded: &RecordedCenc, delivered_as: &str) {
+    eprintln!(
+        "{asin}: the title is now delivered as {delivered_as} — the recorded {} download \
+         at {} cannot be repaired. Delete that file and run \
+         `audible db downloads prune` to drop its record",
+        recorded.content_format,
+        recorded.path.display()
+    );
 }
 
 /// The full Widevine audio path for one title: license → MPD → content key
@@ -410,6 +572,9 @@ pub(super) async fn download_audio_widevine(
         WidevineGrant::Widevine(license) => license,
         WidevineGrant::Mpeg(mpeg) => {
             eprintln!("{asin}: no Widevine asset — downloading the plain MP3");
+            if let Some(recorded) = recorded {
+                note_unrepairable(asin, recorded, "a plain MP3");
+            }
             let dest = join_relative(
                 dir,
                 &format!(
@@ -474,25 +639,18 @@ pub(super) async fn download_audio_widevine(
         ),
     );
     if let Some(recorded) = recorded.filter(|recorded| recorded.content_format != format) {
-        eprintln!(
-            "{asin}: the title is now delivered as {format} — the recorded {} download \
-             at {} cannot be worked on. Delete that file and run \
-             `audible db downloads prune` to drop its record",
-            recorded.content_format,
-            recorded.path.display()
-        );
+        note_unrepairable(asin, recorded, &format);
     }
     let enc_path = cenc_destination(planned, recorded, &format);
     // The key-sidecar location comes from the shared extension map
     // (AUD-99) — the same rule reorganize/orphans/remove follow.
     let wvkey_path =
         crate::naming::sidecar_path(&enc_path).expect("a .cenc path always has a key-sidecar twin");
-    // 3. download the CENC file (ranged, resumeable) and settle its key.
+    // 3. download the CENC file (ranged, resumeable) and settle its key;
+    // 4. record it and, with --decrypt, decrypt it — all under one lock.
     let identity = license.identity();
-    let lock_dir = crate::session::runtime_dir(ctx)
-        .join("audible")
-        .join("download-locks");
-    let (outcome, enc_dest, key) = download_cenc_with_key(
+    let lock_dir = super::download_lock_dir(ctx);
+    let written = download_cenc_with_key(
         &CencJob {
             stream: &stream,
             enc_path: &enc_path,
@@ -521,94 +679,75 @@ pub(super) async fn download_audio_widevine(
                     .await
             }
         },
-    )
-    .await?;
-    if matches!(outcome, DownloadOutcome::AlreadyComplete) {
-        eprintln!("{} already complete", enc_dest.display());
-    }
-    let enc_size = std::fs::metadata(&enc_dest).ok().map(|meta| meta.len());
-    // The license states the media size without the segment index; the
-    // file's size is the CDN's total. Kept for diagnosis only.
-    tracing::debug!(
-        license_size = ?license.content_size,
-        file_size = ?enc_size,
-        "CENC file complete"
-    );
-    super::item::record_download(
-        ctx,
-        marketplace,
-        asin,
-        None,
-        "audio",
-        &format,
-        "original",
-        &request_kind,
-        &enc_dest,
-        enc_size,
-        no_db_write,
-    )
-    .await?;
-    let mut written = vec![("audio".to_string(), enc_dest.display().to_string())];
+        |outcome, enc_dest, key| {
+            let (format, request_kind) = (format.as_str(), request_kind.as_str());
+            let (wvkey_path, codec) = (wvkey_path.as_path(), stream.codec.as_str());
+            let license_size = license.content_size;
+            async move {
+                if matches!(outcome, DownloadOutcome::AlreadyComplete) {
+                    eprintln!("{} already complete", enc_dest.display());
+                }
+                let enc_size = std::fs::metadata(&enc_dest).ok().map(|meta| meta.len());
+                // The license states the media size without the segment
+                // index; the file's size is the CDN's total. Kept for
+                // diagnosis only.
+                tracing::debug!(
+                    license_size = ?license_size,
+                    file_size = ?enc_size,
+                    "CENC file complete"
+                );
+                super::item::record_download(
+                    ctx,
+                    marketplace,
+                    asin,
+                    None,
+                    "audio",
+                    format,
+                    "original",
+                    request_kind,
+                    &enc_dest,
+                    enc_size,
+                    no_db_write,
+                )
+                .await?;
+                let mut written = vec![("audio".to_string(), enc_dest.display().to_string())];
 
-    // 4. optional lossless decrypt (only with --decrypt).
-    if let Some(tool) = decrypt {
-        if !force
-            && !no_db_write
-            && super::decrypt::decrypted_recorded(ctx, marketplace, asin, &format).await?
-        {
-            eprintln!("{asin}: skipping decrypt — {format} already decrypted (use --force)");
-            return Ok((written, pdf_url));
-        }
-        // Next to the encrypted file — the same name the planned path
-        // gives (`<base>.<format>.<ext>`), and the place of an earlier
-        // output when a recorded original is worked on again.
-        let out = enc_dest.with_extension(decrypted_ext(&stream.codec));
-        // Under the destination's lock again: the decrypt reads the pair
-        // and, with `--remove-source`, deletes it. No transfer of this file
-        // and no second decrypt (which would share the staged output) may
-        // run meanwhile.
-        with_target_lock(&lock_dir, &enc_dest, || async {
-            let kid = hex::encode(key.kid);
-            let key_hex = hex::encode(&*key.key);
-            eprintln!("decrypting {} with {} …", enc_dest.display(), tool.label());
-            super::decrypt::run_cenc(tool, &enc_dest, &kid, &key_hex, &out)
-                .await
-                .with_context(|| format!("decrypting {}", enc_dest.display()))?;
-            let out_size = std::fs::metadata(&out).ok().map(|meta| meta.len());
-            super::item::record_download(
-                ctx,
-                marketplace,
-                asin,
-                None,
-                "audio",
-                &format,
-                "decrypted",
-                &request_kind,
-                &out,
-                out_size,
-                no_db_write,
-            )
-            .await?;
-
-            // `--remove-source` drops the encrypted CENC (+ key) and its record.
-            if !keep_source {
-                let _ = tokio::fs::remove_file(&enc_dest).await;
-                let _ = tokio::fs::remove_file(&wvkey_path).await;
-                super::decrypt::drop_original_record(ctx, marketplace, asin, &format, no_db_write)
-                    .await?;
+                // Optional lossless decrypt (only with --decrypt).
+                let Some(tool) = decrypt else {
+                    return Ok(written);
+                };
+                let decrypted = decrypt_pair(&PairDecrypt {
+                    ctx,
+                    marketplace,
+                    asin,
+                    tool,
+                    enc: &enc_dest,
+                    wvkey: wvkey_path,
+                    key: &key,
+                    ext: decrypted_ext(codec),
+                    format,
+                    request_kind,
+                    keep_source,
+                    force,
+                    no_db_write,
+                })
+                .await?;
+                if let Some((out, source_removed)) = decrypted {
+                    if source_removed {
+                        written.clear();
+                    }
+                    // The m4b is the decrypted artifact — same label as the
+                    // aaxc path, so the batch summary's `decrypted` counter
+                    // moves and the table does not show two `audio` rows
+                    // with --keep-source. (The DB row already said
+                    // `variant = decrypted`.)
+                    written.push(("decrypted".into(), out.display().to_string()));
+                }
+                Ok(written)
             }
-            anyhow::Ok(())
-        })
-        .await?;
-        if !keep_source {
-            written.clear();
-        }
-        // The m4b is the decrypted artifact — same label as the aaxc
-        // path, so the batch summary's `decrypted` counter moves and the
-        // table does not show two `audio` rows with --keep-source. (The
-        // DB row already said `variant = decrypted`.)
-        written.push(("decrypted".into(), out.display().to_string()));
-    }
+        },
+    )
+    .await?;
     Ok((written, pdf_url))
 }
 
@@ -619,6 +758,17 @@ fn decrypted_ext(codec: &str) -> &'static str {
         "m4b"
     } else {
         "mp4"
+    }
+}
+
+/// [`decrypted_ext`] for a recorded original, of which only the content
+/// format is known: the Dolby formats (`AC4_…`, `EC3_…`) → `.mp4`, the AAC
+/// family (`AAC_…`, `XHE_…`) → `.m4b`.
+fn recorded_decrypted_ext(content_format: &str) -> &'static str {
+    if content_format.starts_with("AC4") || content_format.starts_with("EC3") {
+        "mp4"
+    } else {
+        "m4b"
     }
 }
 
@@ -788,6 +938,7 @@ mod tests {
                         .push((change, destination, sidecar));
                     Ok(())
                 },
+                |outcome, path, key| async move { Ok((outcome, path, key)) },
             )
             .await
         }
@@ -1291,6 +1442,7 @@ mod tests {
             },
             || async { Ok(two_key_license()) },
             |_| async { Err(anyhow!("database is locked")) },
+            |outcome, path, key| async move { Ok((outcome, path, key)) },
         )
         .await
         .err()
@@ -1298,6 +1450,124 @@ mod tests {
         assert!(error.to_string().contains("database is locked"), "{error}");
         assert_eq!(std::fs::read(&scenario.wvkey_path).unwrap(), wrong_sidecar);
         assert_eq!(std::fs::read(&scenario.enc_path).unwrap(), scenario.media);
+    }
+
+    /// What follows the settled pair — recording, decrypting, removing the
+    /// source — runs while the destination's lock is still held.
+    #[tokio::test]
+    async fn settled_pair_is_handled_under_the_lock() {
+        let scenario = Scenario::new(KID_B).await;
+        let identity = ContentIdentity {
+            version_tag: "acr:1".into(),
+            file_version: None,
+        };
+        let lock_dir = scenario._dir.path().join("locks");
+        let busy_inside = download_cenc_with_key(
+            &CencJob {
+                stream: &scenario.stream(Some(KID_B)),
+                enc_path: &scenario.enc_path,
+                wvkey_path: &scenario.wvkey_path,
+                identity: Some(&identity),
+                expiry: &Expiry::unknown(),
+                lock_dir: &lock_dir,
+                force: false,
+                mp: None,
+            },
+            || async { Ok(two_key_license()) },
+            |_| async { Ok(()) },
+            |_, path, _| {
+                let lock_dir = &lock_dir;
+                async move {
+                    // The pair is finished …
+                    assert!(path.is_file());
+                    // … and nobody else gets at it.
+                    let second: Result<()> =
+                        with_target_lock(lock_dir, &path, || async { Ok(()) }).await;
+                    Ok(second.is_err())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            busy_inside,
+            "the lock must be held while the pair is handled"
+        );
+        // Released afterwards.
+        let after: Result<()> =
+            with_target_lock(&lock_dir, &scenario.enc_path, || async { Ok(()) }).await;
+        after.unwrap();
+    }
+
+    /// `--decrypt` for a recorded original that was not downloaded in this
+    /// run: decrypted locally with its key sidecar — no server involved. A
+    /// pair that does not fit is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_pair_is_decrypted_locally() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        // A stand-in for ffmpeg: writes the key it was given to its output
+        // (the last argument).
+        let tool_path = dir.path().join("tool");
+        std::fs::write(
+            &tool_path,
+            "#!/bin/sh\nfor last; do :; done\nwhile [ \"$1\" != -decryption_key ]; do shift; done\n\
+             printf %s \"$2\" > \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = Tool::Ffmpeg(tool_path);
+        let enc = dir.path().join("Book.AAC_44_128.cenc");
+        let wvkey = dir.path().join("Book.AAC_44_128.wvkey");
+        let out = dir.path().join("Book.AAC_44_128.m4b");
+        let locks = dir.path().join("locks");
+        let decrypt = |keep_source: bool| {
+            let (ctx, tool, enc, locks) = (&ctx, &tool, &enc, &locks);
+            async move {
+                decrypt_recorded(
+                    ctx,
+                    "de",
+                    tool,
+                    "B0EXAMPLE1",
+                    enc,
+                    locks,
+                    "AAC_44_128",
+                    "widevine-aac-high",
+                    keep_source,
+                    false,
+                    // No database in this test.
+                    true,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        std::fs::write(&enc, cenc::fixtures::cenc_file(KID_B, 8)).unwrap();
+
+        // A sidecar of another key id: nothing is decrypted.
+        write_wvkey(&wvkey, &key(KID_A, 0x0A)).unwrap();
+        assert_eq!(decrypt(true).await, None);
+        assert!(!out.exists());
+
+        // The fitting pair: decrypted next to the source, with its key.
+        write_wvkey(&wvkey, &key(KID_B, 0x0B)).unwrap();
+        let done = decrypt(true).await;
+        assert_eq!(
+            done,
+            Some((("decrypted".to_owned(), out.display().to_string()), false))
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "0b".repeat(16));
+        assert!(enc.exists() && wvkey.exists());
+
+        // `--remove-source` takes the pair away afterwards.
+        let done = decrypt(false).await;
+        assert_eq!(done.map(|(_, removed)| removed), Some(true));
+        assert!(out.exists());
+        assert!(!enc.exists() && !wvkey.exists());
     }
 
     /// A destination that is being downloaded by another process is
@@ -1345,6 +1615,7 @@ mod tests {
             },
             || async { Ok(two_key_license()) },
             |_| async { Ok(()) },
+            |outcome, path, key| async move { Ok((outcome, path, key)) },
         )
         .await
         .err()
@@ -1360,6 +1631,15 @@ mod tests {
         assert_eq!(decrypted_ext("mp4a.40.42"), "m4b"); // xHE-AAC
         assert_eq!(decrypted_ext("ec+3"), "mp4"); // E-AC-3 JOC
         assert_eq!(decrypted_ext("ac-4"), "mp4"); // AC-4
+        // A recorded original: the same answer from its content format.
+        for (format, ext) in [
+            ("AAC_44_128", "m4b"),
+            ("XHE_44_137", "m4b"),
+            ("EC3_48_768", "mp4"),
+            ("AC4_48_326", "mp4"),
+        ] {
+            assert_eq!(recorded_decrypted_ext(format), ext, "{format}");
+        }
     }
 
     #[test]
