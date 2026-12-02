@@ -479,6 +479,12 @@ pub async fn stage(transfer: &CencTransfer<'_>) -> Result<Staged, DownloadError>
     })
 }
 
+/// Whether two sightings of an optional identifier (an object version, an
+/// ETag) name different things. A side that did not state it says nothing.
+fn differs(recorded: &Option<String>, current: &Option<String>) -> bool {
+    matches!((recorded, current), (Some(recorded), Some(current)) if recorded != current)
+}
+
 enum Planned {
     Start(Start),
     /// The partial is the whole file already.
@@ -507,10 +513,7 @@ async fn plan_start(
     match read_marker(marker_path) {
         StoredMarker::Json(marker) if marker.belongs_to(identity) => {
             if let Some((total, version)) = seen {
-                let other_object = matches!(
-                    (&marker.object_version_id, version),
-                    (Some(recorded), Some(current)) if recorded != current
-                );
+                let other_object = differs(&marker.object_version_id, version);
                 if other_object {
                     announce(transfer, OBJECT_CHANGED);
                 }
@@ -537,10 +540,7 @@ async fn plan_start(
                     total,
                     object_version,
                 } if total == marker.http_total => {
-                    if let (Some(recorded), Some(current)) =
-                        (&marker.object_version_id, &object_version)
-                        && recorded != current
-                    {
+                    if differs(&marker.object_version_id, &object_version) {
                         announce(transfer, OBJECT_CHANGED);
                         return Ok(Planned::Start(Start::Zero));
                     }
@@ -673,14 +673,8 @@ async fn run_transfer(
 
             // Does this response continue the bytes already on disk?
             let total_changed = known_total.is_some_and(|total| total != range.total);
-            let version_changed = match (&object_id, &current_version) {
-                (Some(recorded), Some(current)) => recorded != current,
-                _ => false,
-            };
-            let etag_changed = match (&etag, &current_etag) {
-                (Some(first), Some(current)) => first != current,
-                _ => false,
-            };
+            let version_changed = differs(&object_id, &current_version);
+            let etag_changed = differs(&etag, &current_etag);
             if offset > 0 && (total_changed || version_changed || etag_changed) {
                 if accepted && total_changed {
                     return Err(protocol("the file's total size changed in mid-transfer"));
