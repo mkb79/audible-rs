@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::{Arg, ArgAction};
 
+use crate::commands::download::widevine::{CencPairProblem, check_cenc_pair};
 use crate::config::ctx::Ctx;
 use crate::db::{
     DOWNLOAD_KINDS as KINDS, DOWNLOAD_VARIANTS as VARIANTS, DownloadEntry, DownloadRecord,
@@ -150,10 +151,28 @@ impl super::Command for DbCommand {
                         )
                         .arg(super::yes_arg()),
                     )
-                    .subcommand(clap::Command::new("check").about(
-                        "List tracked downloads whose file is missing, has an \
-                             unexpected size, or lacks its key sidecar (read-only)",
-                    ))
+                    .subcommand(
+                        clap::Command::new("check")
+                            .about(
+                                "List tracked downloads whose file is missing, has an \
+                                 unexpected size, or whose key sidecar is missing or \
+                                 does not fit (read-only)",
+                            )
+                            .long_about(
+                                "List tracked downloads whose file is missing, has an \
+                                 unexpected size, or lacks its key sidecar. Widevine \
+                                 downloads (.cenc) are also checked against their \
+                                 .wvkey sidecar: a damaged sidecar, an audio key id \
+                                 that cannot be read, and a sidecar holding the key of \
+                                 another key id are reported separately. The check \
+                                 runs offline and changes nothing. It cannot judge a \
+                                 decrypted file whose encrypted source was removed \
+                                 (--remove-source): if such a Widevine AAC title \
+                                 plays as noise, download it again with \
+                                 `audible download --asin <ASIN> --widevine --codec aac \
+                                 --force --decrypt`.",
+                            ),
+                    )
                     .subcommand(
                         clap::Command::new("prune")
                             .about("Remove tracked downloads whose file is missing")
@@ -891,6 +910,19 @@ struct SidecarMissing {
     sidecar: PathBuf,
 }
 
+/// A tracked Widevine original (`.cenc`) whose key sidecar or audio track
+/// fails the offline key check (issue #150): the sidecar is damaged, the
+/// track's key id cannot be read, or the sidecar provably holds the key of
+/// another key id.
+struct KeyProblem {
+    entry: DownloadEntry,
+    /// What is wrong (never `SidecarMissing` — that is [`SidecarMissing`]).
+    problem: CencPairProblem,
+    /// The artifact the finding is about: the sidecar, or the audio file
+    /// when its track cannot be read.
+    path: PathBuf,
+}
+
 /// All tracked downloads, partitioned by on-disk state.
 struct DownloadsReport {
     total: usize,
@@ -902,6 +934,18 @@ struct DownloadsReport {
     /// Encrypted originals whose key sidecar is gone. A record can be
     /// here and in `mismatched` at once — two distinct problems.
     sidecar_missing: Vec<SidecarMissing>,
+    /// Widevine originals failing the offline key check. Independent of
+    /// the other categories.
+    key_problems: Vec<KeyProblem>,
+}
+
+impl DownloadsReport {
+    fn count(&self, problem: CencPairProblem) -> usize {
+        self.key_problems
+            .iter()
+            .filter(|item| item.problem == problem)
+            .count()
+    }
 }
 
 /// Loads all tracked downloads and classifies them by on-disk state.
@@ -915,16 +959,38 @@ async fn scan_downloads(ctx: &Ctx) -> Result<DownloadsReport> {
 /// missing key sidecars — one `stat` per record covers existence + size
 /// (AUD-102), plus one per encrypted original for its sidecar (AUD-106;
 /// `sidecar_path` is extension-based, so everything without a sidecar
-/// self-selects out).
+/// self-selects out). Widevine originals additionally get the offline key
+/// check, which reads the sidecar and the head of the file — nothing is
+/// written and nothing is requested.
 fn classify_downloads(entries: Vec<DownloadEntry>) -> DownloadsReport {
     let total = entries.len();
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
     let mut sidecar_missing = Vec::new();
+    let mut key_problems = Vec::new();
     for entry in entries {
         match file_size(Path::new(&entry.file_path)) {
             None => missing.push(entry),
             Some(found) => {
+                let file = Path::new(&entry.file_path);
+                if file.extension().is_some_and(|ext| ext == "cenc") {
+                    for problem in check_cenc_pair(file) {
+                        let path = match problem {
+                            // Reported with the sidecar-less aaxc below.
+                            CencPairProblem::SidecarMissing => continue,
+                            CencPairProblem::TrackUnreadable => file.to_path_buf(),
+                            CencPairProblem::SidecarInvalid | CencPairProblem::KeyMismatch => {
+                                crate::naming::sidecar_path(file)
+                                    .unwrap_or_else(|| file.to_path_buf())
+                            }
+                        };
+                        key_problems.push(KeyProblem {
+                            entry: entry.clone(),
+                            problem,
+                            path,
+                        });
+                    }
+                }
                 if let Some(sidecar) = crate::naming::sidecar_path(Path::new(&entry.file_path))
                     && !sidecar.exists()
                 {
@@ -944,6 +1010,17 @@ fn classify_downloads(entries: Vec<DownloadEntry>) -> DownloadsReport {
         missing,
         mismatched,
         sidecar_missing,
+        key_problems,
+    }
+}
+
+/// The `problem` column text of a key finding.
+fn key_problem_label(problem: CencPairProblem) -> &'static str {
+    match problem {
+        CencPairProblem::SidecarMissing => "sidecar missing",
+        CencPairProblem::SidecarInvalid => "sidecar invalid",
+        CencPairProblem::TrackUnreadable => "key id unreadable",
+        CencPairProblem::KeyMismatch => "sidecar key mismatch",
     }
 }
 
@@ -1268,17 +1345,19 @@ async fn downloads_remove(
 }
 
 /// `db downloads check` — read-only report of records with missing files,
-/// an on-disk size that differs from the recorded one (AUD-102), or a
-/// missing key sidecar of an encrypted original (AUD-106).
+/// an on-disk size that differs from the recorded one (AUD-102), a missing
+/// key sidecar of an encrypted original (AUD-106), or a Widevine original
+/// whose sidecar does not fit its audio track (issue #150).
 async fn downloads_check(ctx: &Ctx) -> Result<()> {
     let report = scan_downloads(ctx).await?;
     if report.missing.is_empty()
         && report.mismatched.is_empty()
         && report.sidecar_missing.is_empty()
+        && report.key_problems.is_empty()
     {
         eprintln!(
             "all {} tracked downloads check out (files present, sizes match, \
-             key sidecars in place)",
+             key sidecars in place and fitting)",
             report.total
         );
         return Ok(());
@@ -1314,6 +1393,15 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
                     &item.sidecar.display().to_string(),
                 )
             }))
+            .chain(report.key_problems.iter().map(|item| {
+                problem_row(
+                    &item.entry,
+                    key_problem_label(item.problem),
+                    None,
+                    None,
+                    &item.path.display().to_string(),
+                )
+            }))
             .collect(),
     ));
 
@@ -1342,6 +1430,33 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
             report.total
         );
     }
+    let key_mismatches = report.count(CencPairProblem::KeyMismatch);
+    if key_mismatches > 0 {
+        eprintln!(
+            "{key_mismatches} of {} tracked downloads have a key sidecar (.wvkey) that \
+             does not belong to the audio track — a file decrypted with it is not \
+             playable audio. The next `audible download` of the title replaces the key; \
+             add `--decrypt` to decrypt again",
+            report.total
+        );
+    }
+    let invalid = report.count(CencPairProblem::SidecarInvalid);
+    if invalid > 0 {
+        eprintln!(
+            "{invalid} of {} tracked downloads have a damaged key sidecar (.wvkey) — \
+             the next `audible download` of the title replaces it",
+            report.total
+        );
+    }
+    let unreadable = report.count(CencPairProblem::TrackUnreadable);
+    if unreadable > 0 {
+        eprintln!(
+            "{unreadable} of {} tracked downloads are Widevine files whose audio key id \
+             cannot be read — truncated or damaged? The next `audible download` of the \
+             title replaces the file",
+            report.total
+        );
+    }
     Ok(())
 }
 
@@ -1367,9 +1482,9 @@ fn problem_row(
 }
 
 /// `db downloads prune` — remove records whose file is missing, after a
-/// confirmation prompt (skipped with `--yes`). Size mismatches and missing
-/// key sidecars are never prunable: the file is there, just suspect —
-/// re-fetching is `download --force`'s job (AUD-102/AUD-106).
+/// confirmation prompt (skipped with `--yes`). Size mismatches, missing
+/// key sidecars and key findings are never prunable: the file is there,
+/// just suspect — repairing is `download`'s job (AUD-102/AUD-106, #150).
 async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
     let report = scan_downloads(ctx).await?;
     if !report.mismatched.is_empty() {
@@ -1382,6 +1497,12 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
         eprintln!(
             "note: {} missing key sidecar(s) left untouched (see `audible db downloads check`)",
             report.sidecar_missing.len()
+        );
+    }
+    if !report.key_problems.is_empty() {
+        eprintln!(
+            "note: {} Widevine key finding(s) left untouched (see `audible db downloads check`)",
+            report.key_problems.len()
         );
     }
     let (total, missing) = (report.total, report.missing);
@@ -1531,6 +1652,102 @@ mod tests {
                 .file_path
                 .ends_with("truncated_keyless.aaxc")
         );
+    }
+
+    /// The offline key check for Widevine originals (issue #150): each
+    /// finding is told apart, the intact pair and other formats raise none,
+    /// and nothing on disk is changed.
+    #[test]
+    fn classify_checks_widevine_keys_offline() {
+        use crate::widevine::cenc::fixtures::cenc_file;
+
+        const KID_A: [u8; 16] = [0xA1; 16];
+        const KID_B: [u8; 16] = [0xB2; 16];
+        let wvkey = |kid: [u8; 16]| {
+            format!(
+                r#"{{"kid":"{}","key":"{}"}}"#,
+                hex::encode(kid),
+                "0b".repeat(16)
+            )
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| tmp.path().join(name);
+        // (stem, media, sidecar)
+        let cases: Vec<(&str, Vec<u8>, Option<String>)> = vec![
+            ("intact", cenc_file(KID_B, 8), Some(wvkey(KID_B))),
+            ("mismatch", cenc_file(KID_B, 8), Some(wvkey(KID_A))),
+            ("damaged", cenc_file(KID_B, 8), Some("{ torn".into())),
+            ("keyless", cenc_file(KID_B, 8), None),
+            ("unreadable", b"not an mp4".to_vec(), Some(wvkey(KID_B))),
+        ];
+        let mut entries = Vec::new();
+        for (stem, media, sidecar) in &cases {
+            let path = file(&format!("{stem}.AAC_44_128.cenc"));
+            std::fs::write(&path, media).unwrap();
+            if let Some(sidecar) = sidecar {
+                std::fs::write(file(&format!("{stem}.AAC_44_128.wvkey")), sidecar).unwrap();
+            }
+            entries.push(entry(path.display().to_string(), Some(media.len() as u64)));
+        }
+        // An aaxc never gets the Widevine check.
+        std::fs::write(file("other.aaxc"), b"1234").unwrap();
+        std::fs::write(file("other.voucher"), b"k").unwrap();
+        entries.push(entry(file("other.aaxc").display().to_string(), Some(4)));
+
+        let snapshot = |dir: &Path| {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = snapshot(tmp.path());
+        let report = classify_downloads(entries);
+        assert_eq!(snapshot(tmp.path()), before, "the check must not write");
+
+        let found: Vec<(String, &str)> = report
+            .key_problems
+            .iter()
+            .map(|item| {
+                (
+                    item.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    key_problem_label(item.problem),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "mismatch.AAC_44_128.wvkey".to_owned(),
+                    "sidecar key mismatch"
+                ),
+                ("damaged.AAC_44_128.wvkey".to_owned(), "sidecar invalid"),
+                ("unreadable.AAC_44_128.cenc".to_owned(), "key id unreadable"),
+            ]
+        );
+        assert_eq!(report.count(CencPairProblem::KeyMismatch), 1);
+        // The missing sidecar stays in its own category.
+        assert_eq!(report.sidecar_missing.len(), 1);
+        assert!(
+            report.sidecar_missing[0]
+                .sidecar
+                .ends_with("keyless.AAC_44_128.wvkey")
+        );
+        // None of this is a missing file: prune has nothing to remove.
+        assert!(report.missing.is_empty());
+        assert!(report.mismatched.is_empty());
     }
 
     /// Creates a database file with both sidecars and the sync lock file

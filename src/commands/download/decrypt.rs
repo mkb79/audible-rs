@@ -198,6 +198,9 @@ pub(super) async fn run_cenc(
     key: &str,
     out: &Path,
 ) -> Result<()> {
+    // Written next to `out` and renamed on success: an existing output (a
+    // file decrypted earlier) is only replaced by a complete new one.
+    let staged = staged_output_path(out);
     let cmd = match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
@@ -209,7 +212,7 @@ pub(super) async fn run_cenc(
                 .arg(key)
                 .arg("--moov_faststart")
                 .arg("-o")
-                .arg(out);
+                .arg(&staged);
             cmd
         }
         Tool::Ffmpeg(path) => {
@@ -229,11 +232,26 @@ pub(super) async fn run_cenc(
                 .arg("0")
                 .arg("-movflags")
                 .arg("+faststart")
-                .arg(out);
+                .arg(&staged);
             cmd
         }
     };
-    execute(cmd, tool, out).await
+    execute(cmd, tool, &staged).await?;
+    tokio::fs::rename(&staged, out)
+        .await
+        .with_context(|| format!("moving the decrypted file to {}", out.display()))
+}
+
+/// The temp path a decrypt writes to before it replaces `out`: a hidden
+/// sibling that keeps the extension, which the tools derive the container
+/// format from.
+fn staged_output_path(out: &Path) -> PathBuf {
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match out.extension() {
+        Some(ext) => format!(".{stem}.decrypting.{}", ext.to_string_lossy()),
+        None => format!(".{stem}.decrypting"),
+    };
+    out.with_file_name(name)
 }
 
 /// Runs the decrypt step for one item (AUD-27): turns its downloaded audio
@@ -434,6 +452,34 @@ pub(super) async fn drop_original_record(
     Ok(())
 }
 
+/// Drops the `(audio, decrypted)` record of one format: the file it points
+/// to was produced from a source or key that is being replaced. The file
+/// itself stays until a new decrypt succeeds. A no-op under
+/// `--no-db-write`.
+pub(super) async fn drop_decrypted_record(
+    ctx: &Ctx,
+    marketplace: &str,
+    asin: &str,
+    content_format: &str,
+    no_db_write: bool,
+) -> Result<()> {
+    if no_db_write {
+        return Ok(());
+    }
+    let context =
+        || format!("{asin}: could not invalidate the record of the previously decrypted file");
+    let db = ctx.open_library_db().await.with_context(context)?;
+    let key = (
+        asin.to_owned(),
+        marketplace.to_owned(),
+        "audio".to_owned(),
+        content_format.to_owned(),
+        "decrypted".to_owned(),
+    );
+    db.delete_downloads(vec![key]).await.with_context(context)?;
+    Ok(())
+}
+
 /// Reads the `{ "key", "iv" }` voucher sidecar. `None` if absent/unreadable.
 /// The values are sensitive and never logged.
 fn read_keyfile(path: &Path) -> Option<(String, String)> {
@@ -563,6 +609,52 @@ mod tests {
             .parse()
             .ok()?;
         Some((major, minor))
+    }
+
+    /// A decrypt writes next to its output and replaces it only on
+    /// success: a failed run keeps the previous file, and leaves no
+    /// partial behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cenc_decrypt_replaces_the_output_only_on_success() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Stand-ins for ffmpeg: the output path is the last argument.
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nfor last; do :; done\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let failing = script(
+            "fail",
+            r#"printf partial > "$last"; echo "bad key" >&2; exit 1"#,
+        );
+        let working = script("ok", r#"printf new > "$last""#);
+        let input = dir.path().join("Book.cenc");
+        let out = dir.path().join("Book.m4b");
+        std::fs::write(&input, b"encrypted").unwrap();
+        std::fs::write(&out, b"previous").unwrap();
+        let (kid, key) = ("00".repeat(16), "11".repeat(16));
+
+        let error = run_cenc(&Tool::Ffmpeg(failing), &input, &kid, &key, &out)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("bad key"), "{error}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+        assert!(!staged_output_path(&out).exists());
+
+        run_cenc(&Tool::Ffmpeg(working), &input, &kid, &key, &out)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        assert!(!staged_output_path(&out).exists());
+        // The staged name keeps the extension the tools pick the format by.
+        assert_eq!(
+            staged_output_path(Path::new("/dl/Book.AAC_44_128.m4b")),
+            Path::new("/dl/.Book.AAC_44_128.decrypting.m4b")
+        );
     }
 
     #[test]

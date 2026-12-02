@@ -50,7 +50,7 @@ mod info;
 mod orphans;
 mod reorganize;
 pub(crate) mod request_kind;
-mod widevine;
+pub(crate) mod widevine;
 
 use crate::naming::{base_filename, download_dir};
 pub(crate) use reorganize::{hint_reorganize, key_affects_filenames};

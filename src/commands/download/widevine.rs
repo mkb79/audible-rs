@@ -120,6 +120,47 @@ pub(super) fn write_wvkey(path: &Path, key: &ContentKey) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+/// What is wrong with a local CENC file and its `.wvkey` sidecar, checked
+/// offline: only the sidecar and the head of the file are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CencPairProblem {
+    /// There is no sidecar.
+    SidecarMissing,
+    /// The sidecar is unreadable, or its key id or key is not 16 bytes.
+    SidecarInvalid,
+    /// The audio track's key id cannot be read from the file, or the file
+    /// needs more than one key.
+    TrackUnreadable,
+    /// Proven: the sidecar holds the key of another key id than the audio
+    /// track uses — what releases before the fix for issue #150 stored
+    /// for AAC-LC titles. A decrypt with it yields noise.
+    KeyMismatch,
+}
+
+/// Checks a local CENC file against its key sidecar. An unreadable track is
+/// reported alongside a sidecar problem — they are independent findings.
+pub(crate) fn check_cenc_pair(cenc_path: &Path) -> Vec<CencPairProblem> {
+    let mut problems = Vec::new();
+    let track_kid = cenc::file_track_kid(cenc_path)
+        .ok()
+        .and_then(|kid| kid.ok());
+    if track_kid.is_none() {
+        problems.push(CencPairProblem::TrackUnreadable);
+    }
+    let sidecar_path = crate::naming::sidecar_path(cenc_path);
+    match &sidecar_path {
+        Some(path) if path.exists() => match (read_wvkey(path), track_kid) {
+            (None, _) => problems.push(CencPairProblem::SidecarInvalid),
+            (Some(key), Some(track_kid)) if key.kid != track_kid => {
+                problems.push(CencPairProblem::KeyMismatch);
+            }
+            _ => {}
+        },
+        _ => problems.push(CencPairProblem::SidecarMissing),
+    }
+    problems
+}
+
 /// The key id of the audio track at `content_url`, read from a bounded
 /// request for the head of the file (the init segment comes first). Used
 /// when the MPD states no key id.
@@ -169,6 +210,15 @@ struct CencJob<'a> {
     mp: Option<&'a MultiProgress>,
 }
 
+/// Why the finished file/key pair on disk is about to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairChange {
+    /// The encrypted file at the destination is replaced by a new transfer.
+    SourceReplaced,
+    /// The file stays, but its sidecar held the key of another key id.
+    WrongKeyReplaced,
+}
+
 /// Steps 2 and 3 of the Widevine path: settle the content key for the audio
 /// track, bring the complete CENC file onto disk, and publish file and key
 /// together. Returns the download outcome, the file and its key.
@@ -194,27 +244,42 @@ struct CencJob<'a> {
 ///
 /// `fetch_license_keys` is called at most once, and only when the sidecar
 /// cannot serve the track.
-async fn download_cenc_with_key<F, Fut>(
+///
+/// `before_change` runs right before the first change to an **existing**
+/// finished pair — a replaced source file, or a sidecar proven to hold the
+/// wrong key. Whatever was derived from the old pair (a decrypted file's
+/// database record) is invalidated there, so a crash after the change
+/// cannot leave it standing as valid.
+async fn download_cenc_with_key<F, Fut, B, BFut>(
     job: &CencJob<'_>,
     fetch_license_keys: F,
+    before_change: B,
 ) -> Result<(DownloadOutcome, PathBuf, ContentKey)>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<ContentKey>>>,
+    B: FnOnce(PairChange) -> BFut,
+    BFut: std::future::Future<Output = Result<()>>,
 {
     with_target_lock(job.lock_dir, job.enc_path, || async {
         let track_kid = match job.stream.default_kid {
             Some(kid) => kid,
             None => remote_track_kid(&job.stream.content_url, job.expiry).await?,
         };
+        // A valid sidecar for another key id than the track's.
+        let mut foreign_sidecar = false;
         let (key, on_disk) = match read_wvkey(job.wvkey_path) {
             Some(sidecar) if sidecar.kid == track_kid => (sidecar, true),
-            _ => (select_key(fetch_license_keys().await?, &track_kid)?, false),
+            sidecar => {
+                foreign_sidecar = sidecar.is_some();
+                (select_key(fetch_license_keys().await?, &track_kid)?, false)
+            }
         };
 
         // A file already at the destination is only kept when its track
         // uses this key id; size alone cannot tell two encodes apart.
-        let stale_destination = job.enc_path.is_file()
+        let had_destination = job.enc_path.is_file();
+        let stale_destination = had_destination
             && cenc::file_track_kid(job.enc_path)
                 .ok()
                 .and_then(|kid| kid.ok())
@@ -244,6 +309,17 @@ where
             ));
         }
         let outcome = staged.outcome();
+        let change = match outcome {
+            DownloadOutcome::Downloaded if had_destination => Some(PairChange::SourceReplaced),
+            // The kept file uses the track's key id, the sidecar did not.
+            DownloadOutcome::AlreadyComplete if foreign_sidecar => {
+                Some(PairChange::WrongKeyReplaced)
+            }
+            _ => None,
+        };
+        if let Some(change) = change {
+            before_change(change).await?;
+        }
         let enc_dest = staged
             .publish()
             .with_context(|| format!("moving the download to {}", job.enc_path.display()))?;
@@ -385,6 +461,23 @@ pub(super) async fn download_audio_widevine(
             mp,
         },
         || license_keys(client, marketplace, asin, cdm, &stream.pssh_init_data),
+        // What was decrypted from the old pair is not this title's audio
+        // (a replaced source) or noise (a wrong key): drop its record
+        // before the pair changes, so `--decrypt` regenerates it — in this
+        // run or, after a crash, in the next one.
+        |change| {
+            let format = format.as_str();
+            async move {
+                if matches!(change, PairChange::WrongKeyReplaced) {
+                    eprintln!(
+                        "{asin}: the stored key did not fit the audio — replacing it; \
+                     a file decrypted with it has to be decrypted again (--decrypt)"
+                    );
+                }
+                super::decrypt::drop_decrypted_record(ctx, marketplace, asin, format, no_db_write)
+                    .await
+            }
+        },
     )
     .await?;
     if matches!(outcome, DownloadOutcome::AlreadyComplete) {
@@ -568,6 +661,10 @@ mod tests {
         wvkey_path: PathBuf,
         media: Vec<u8>,
         license_calls: std::sync::atomic::AtomicUsize,
+        /// Every `before_change` call: the reason plus the destination and
+        /// sidecar bytes found on disk at that moment.
+        #[allow(clippy::type_complexity)]
+        changes: std::sync::Mutex<Vec<(PairChange, Option<Vec<u8>>, Option<Vec<u8>>)>>,
     }
 
     impl Scenario {
@@ -589,6 +686,7 @@ mod tests {
                 wvkey_path,
                 media,
                 license_calls: std::sync::atomic::AtomicUsize::new(0),
+                changes: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -629,8 +727,29 @@ mod tests {
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(license)
                 },
+                |change| async move {
+                    // Recorded together with what was on disk at that
+                    // moment: the hook must run before the pair changes.
+                    let destination = std::fs::read(&self.enc_path).ok();
+                    let sidecar = std::fs::read(&self.wvkey_path).ok();
+                    self.changes
+                        .lock()
+                        .unwrap()
+                        .push((change, destination, sidecar));
+                    Ok(())
+                },
             )
             .await
+        }
+
+        /// The reasons `before_change` was called with.
+        fn change_reasons(&self) -> Vec<PairChange> {
+            self.changes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(change, _, _)| *change)
+                .collect()
         }
 
         fn license_calls(&self) -> usize {
@@ -966,6 +1085,148 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), scenario.media);
     }
 
+    /// The offline pair check that `db downloads check` and the pre-skip
+    /// repair share.
+    #[test]
+    fn cenc_pair_check_tells_the_findings_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cenc_path = dir.path().join("Book.AAC_44_128.cenc");
+        let wvkey_path = dir.path().join("Book.AAC_44_128.wvkey");
+        std::fs::write(&cenc_path, cenc::fixtures::cenc_file(KID_B, 8)).unwrap();
+
+        assert_eq!(
+            check_cenc_pair(&cenc_path),
+            [CencPairProblem::SidecarMissing]
+        );
+        write_wvkey(&wvkey_path, &key(KID_B, 0x0B)).unwrap();
+        assert_eq!(check_cenc_pair(&cenc_path), []);
+        write_wvkey(&wvkey_path, &key(KID_A, 0x0A)).unwrap();
+        assert_eq!(check_cenc_pair(&cenc_path), [CencPairProblem::KeyMismatch]);
+        std::fs::write(&wvkey_path, b"{ torn").unwrap();
+        assert_eq!(
+            check_cenc_pair(&cenc_path),
+            [CencPairProblem::SidecarInvalid]
+        );
+
+        // An unreadable track is its own finding, next to a sidecar one.
+        std::fs::write(&cenc_path, b"not an mp4").unwrap();
+        assert_eq!(
+            check_cenc_pair(&cenc_path),
+            [
+                CencPairProblem::TrackUnreadable,
+                CencPairProblem::SidecarInvalid
+            ]
+        );
+        write_wvkey(&wvkey_path, &key(KID_B, 0x0B)).unwrap();
+        assert_eq!(
+            check_cenc_pair(&cenc_path),
+            [CencPairProblem::TrackUnreadable]
+        );
+        // A file that needs two keys cannot be served by one sidecar.
+        let two_keys = cenc::fixtures::init_segment(&[
+            cenc::fixtures::trak(b"soun", &[cenc::fixtures::enca(KID_A)]),
+            cenc::fixtures::trak(b"soun", &[cenc::fixtures::enca(KID_B)]),
+        ]);
+        std::fs::write(&cenc_path, two_keys).unwrap();
+        assert_eq!(
+            check_cenc_pair(&cenc_path),
+            [CencPairProblem::TrackUnreadable]
+        );
+    }
+
+    /// `before_change` fires exactly when an existing finished pair is
+    /// about to change — and before it does.
+    #[tokio::test]
+    async fn pair_changes_are_announced_before_they_happen() {
+        // Nothing existed, or the pair is intact: no change to announce.
+        let scenario = Scenario::new(KID_B).await;
+        scenario
+            .run(Some(KID_B), false, two_key_license())
+            .await
+            .unwrap();
+        scenario.run(Some(KID_B), false, Vec::new()).await.unwrap();
+        assert_eq!(scenario.change_reasons(), []);
+
+        // A lost sidecar proves nothing about earlier decrypts.
+        std::fs::remove_file(&scenario.wvkey_path).unwrap();
+        scenario
+            .run(Some(KID_B), false, two_key_license())
+            .await
+            .unwrap();
+        assert_eq!(scenario.change_reasons(), []);
+
+        // The pre-fix state: the right file with the wrong key.
+        write_wvkey(&scenario.wvkey_path, &key(KID_A, 0x0A)).unwrap();
+        let wrong_sidecar = std::fs::read(&scenario.wvkey_path).unwrap();
+        scenario
+            .run(Some(KID_B), false, two_key_license())
+            .await
+            .unwrap();
+        {
+            let changes = scenario.changes.lock().unwrap();
+            assert_eq!(changes.len(), 1);
+            let (reason, destination, sidecar) = &changes[0];
+            assert_eq!(*reason, PairChange::WrongKeyReplaced);
+            // At that moment the pair was still the old one.
+            assert_eq!(destination.as_deref(), Some(scenario.media.as_slice()));
+            assert_eq!(sidecar.as_deref(), Some(wrong_sidecar.as_slice()));
+        }
+        assert_eq!(read_wvkey(&scenario.wvkey_path).unwrap().kid, KID_B);
+
+        // `--force` replaces the source.
+        scenario.changes.lock().unwrap().clear();
+        scenario.run(Some(KID_B), true, Vec::new()).await.unwrap();
+        assert_eq!(scenario.change_reasons(), [PairChange::SourceReplaced]);
+
+        // A file of another key id is replaced: announced with the old
+        // file still in place.
+        let scenario = Scenario::new(KID_B).await;
+        let old_media = cenc::fixtures::cenc_file(KID_A, 64);
+        std::fs::write(&scenario.enc_path, &old_media).unwrap();
+        write_wvkey(&scenario.wvkey_path, &key(KID_A, 0x0A)).unwrap();
+        scenario
+            .run(Some(KID_B), false, two_key_license())
+            .await
+            .unwrap();
+        let changes = scenario.changes.lock().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, PairChange::SourceReplaced);
+        assert_eq!(changes[0].1.as_deref(), Some(old_media.as_slice()));
+    }
+
+    /// When the invalidation fails, the pair is left as it was.
+    #[tokio::test]
+    async fn failed_invalidation_changes_nothing() {
+        let scenario = Scenario::new(KID_B).await;
+        std::fs::write(&scenario.enc_path, &scenario.media).unwrap();
+        write_wvkey(&scenario.wvkey_path, &key(KID_A, 0x0A)).unwrap();
+        let wrong_sidecar = std::fs::read(&scenario.wvkey_path).unwrap();
+        let identity = ContentIdentity {
+            version_tag: "acr:1".into(),
+            file_version: None,
+        };
+        let error = download_cenc_with_key(
+            &CencJob {
+                stream: &scenario.stream(Some(KID_B)),
+                enc_path: &scenario.enc_path,
+                wvkey_path: &scenario.wvkey_path,
+                identity: Some(&identity),
+                expiry: &Expiry::unknown(),
+                lock_dir: &scenario._dir.path().join("locks"),
+                force: false,
+                mp: None,
+            },
+            || async { Ok(two_key_license()) },
+            |_| async { Err(anyhow!("database is locked")) },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("database is locked"), "{error}");
+        assert_eq!(std::fs::read(&scenario.wvkey_path).unwrap(), wrong_sidecar);
+        assert_eq!(std::fs::read(&scenario.enc_path).unwrap(), scenario.media);
+    }
+
     /// A destination that is being downloaded by another process is
     /// reported at once; nothing is requested.
     #[tokio::test]
@@ -1010,6 +1271,7 @@ mod tests {
                 mp: None,
             },
             || async { Ok(two_key_license()) },
+            |_| async { Ok(()) },
         )
         .await
         .err()

@@ -2,6 +2,7 @@
 //! [`download_one`] (skip logic, license choice, artifact loop, decrypt
 //! tail), the batch counters and the download-record bookkeeping.
 
+use super::widevine::CencPairProblem;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -123,9 +124,13 @@ pub(super) async fn download_one(
     // The audio request-kind candidates feed both the record-based skip
     // and the license-reuse lookup below.
     let audio_candidates = request_kind::candidates(plan.widevine, plan.codec_xhe, plan.quality);
+    // Set when a recorded Widevine original needs its key or file repaired
+    // (issue #150): the audio target then stays and takes the Widevine path.
+    let mut repair_widevine = false;
     if !plan.force && !plan.no_db_write {
-        skip_already_downloaded(ctx, plan.marketplace, asin, &mut targets, &audio_candidates)
-            .await?;
+        repair_widevine =
+            skip_already_downloaded(ctx, plan.marketplace, asin, &mut targets, &audio_candidates)
+                .await?;
         // With --decrypt, fall through even when every download target is
         // already recorded — the decrypt step may still have work (AUD-97)
         // and brings its own format-aware skip. Without it, bulk re-runs
@@ -140,7 +145,7 @@ pub(super) async fn download_one(
     // downloadable aaxc asset (aaxc licenserequest → 000307/acr:null — e.g. an
     // AYCL/Plus title Audible now serves via Widevine only) falls back to it,
     // which is what makes the aaxc attempt below the detection for it.
-    let mut widevine_audio = plan.widevine;
+    let mut widevine_audio = plan.widevine || repair_widevine;
 
     // A license only ever serves the aaxc audio download: PDFs load from the
     // companion-file URL without one (AUD-103), chapters and covers come from
@@ -376,12 +381,13 @@ async fn skip_already_downloaded(
     asin: &str,
     targets: &mut BTreeSet<Artifact>,
     audio_request_kinds: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     let db = ctx
         .open_library_db()
         .await
         .context("could not consult the download records (skip check)")?;
     let mut keep = BTreeSet::new();
+    let mut repair_widevine = false;
     for target in targets.iter().copied() {
         // Covers (per size) and chapters (per flat/tree) have variants; their
         // skip is decided per variant in-branch.
@@ -409,6 +415,37 @@ async fn skip_already_downloaded(
             .context("could not consult the download records (skip check)")?
             .is_empty()
         };
+        if recorded && matches!(target, Artifact::Audio) {
+            // A recorded Widevine original that is still on disk is checked
+            // against its key sidecar before it is skipped — locally, with
+            // no license request. A pair that does not fit goes through the
+            // Widevine path, which repairs the key or replaces the file.
+            let originals = db
+                .download_records_variant(
+                    asin.to_owned(),
+                    marketplace.to_owned(),
+                    "audio".to_owned(),
+                    "original".to_owned(),
+                )
+                .await
+                .context("could not consult the download records (skip check)")?;
+            if let Some(problem) = recorded_cenc_problem(&originals, audio_request_kinds) {
+                eprintln!(
+                    "{asin}: the recorded Widevine download needs repair ({}) — \
+                     taking the Widevine path",
+                    match problem {
+                        CencPairProblem::SidecarMissing => "its key sidecar is missing",
+                        CencPairProblem::SidecarInvalid => "its key sidecar is damaged",
+                        CencPairProblem::TrackUnreadable => "its audio key id cannot be read",
+                        CencPairProblem::KeyMismatch =>
+                            "its key sidecar does not belong to the audio",
+                    }
+                );
+                repair_widevine = true;
+                keep.insert(target);
+                continue;
+            }
+        }
         if recorded {
             eprintln!(
                 "skipping {} — already recorded (use --force)",
@@ -419,7 +456,23 @@ async fn skip_already_downloaded(
         }
     }
     *targets = keep;
-    Ok(())
+    Ok(repair_widevine)
+}
+
+/// The first problem of a recorded Widevine original (`.cenc`) that this
+/// request would resolve to and whose file is still on disk. `None` when
+/// every such pair is intact — or when the source was removed on purpose
+/// (`--remove-source`): then the record alone decides, as before.
+fn recorded_cenc_problem(
+    originals: &[crate::db::DownloadRecord],
+    audio_request_kinds: &[String],
+) -> Option<CencPairProblem> {
+    originals
+        .iter()
+        .filter(|record| audio_request_kinds.contains(&record.request_kind))
+        .map(|record| Path::new(&record.file_path))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "cenc") && path.is_file())
+        .find_map(|path| super::widevine::check_cenc_pair(path).into_iter().next())
 }
 
 /// Whether a specific artifact variant (`kind` + `content_format`) is
@@ -507,6 +560,70 @@ pub(super) async fn record_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local pre-skip check for recorded Widevine originals.
+    #[test]
+    fn recorded_cenc_problem_checks_only_matching_files_on_disk() {
+        use crate::widevine::cenc::fixtures::cenc_file;
+
+        const KID_A: [u8; 16] = [0xA1; 16];
+        const KID_B: [u8; 16] = [0xB2; 16];
+        let tmp = tempfile::tempdir().unwrap();
+        let record = |name: &str, request_kind: &str| crate::db::DownloadRecord {
+            asin: "B0EXAMPLE1".into(),
+            kind: "audio".into(),
+            acr: None,
+            content_format: "AAC_44_128".into(),
+            variant: "original".into(),
+            request_kind: request_kind.into(),
+            version: None,
+            sku: None,
+            file_path: tmp.path().join(name).display().to_string(),
+            file_size: None,
+        };
+        let write_pair = |stem: &str, sidecar_kid: Option<[u8; 16]>| {
+            std::fs::write(tmp.path().join(format!("{stem}.cenc")), cenc_file(KID_B, 8)).unwrap();
+            if let Some(kid) = sidecar_kid {
+                std::fs::write(
+                    tmp.path().join(format!("{stem}.wvkey")),
+                    format!(
+                        r#"{{"kid":"{}","key":"{}"}}"#,
+                        hex::encode(kid),
+                        "0b".repeat(16)
+                    ),
+                )
+                .unwrap();
+            }
+        };
+        write_pair("intact", Some(KID_B));
+        write_pair("mismatch", Some(KID_A));
+        write_pair("keyless", None);
+        std::fs::write(tmp.path().join("book.aaxc"), b"1234").unwrap();
+        let kinds = vec!["widevine-aac-high".to_owned(), "mpeg".to_owned()];
+
+        // An intact pair, a removed source and other formats: plain skip.
+        let fine = [
+            record("intact.cenc", "widevine-aac-high"),
+            record("removed.cenc", "widevine-aac-high"),
+            record("book.aaxc", "widevine-aac-high"),
+        ];
+        assert_eq!(recorded_cenc_problem(&fine, &kinds), None);
+
+        // Each kind of broken pair is found …
+        assert_eq!(
+            recorded_cenc_problem(&[record("mismatch.cenc", "widevine-aac-high")], &kinds),
+            Some(CencPairProblem::KeyMismatch)
+        );
+        assert_eq!(
+            recorded_cenc_problem(&[record("keyless.cenc", "widevine-aac-high")], &kinds),
+            Some(CencPairProblem::SidecarMissing)
+        );
+        // … but only for a record this request resolves to.
+        assert_eq!(
+            recorded_cenc_problem(&[record("mismatch.cenc", "widevine-xhe-high")], &kinds),
+            None
+        );
+    }
 
     #[test]
     fn summary_line_counts_items_and_artifact_kinds() {
