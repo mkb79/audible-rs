@@ -1435,8 +1435,8 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
         eprintln!(
             "{key_mismatches} of {} tracked downloads have a key sidecar (.wvkey) that \
              does not belong to the audio track — a file decrypted with it is not \
-             playable audio. The next `audible download` of the title replaces the key; \
-             add `--decrypt` to decrypt again",
+             playable audio. Downloading the title again with the same codec and quality \
+             replaces the key; add `--decrypt` to decrypt again",
             report.total
         );
     }
@@ -1444,7 +1444,7 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
     if invalid > 0 {
         eprintln!(
             "{invalid} of {} tracked downloads have a damaged key sidecar (.wvkey) — \
-             the next `audible download` of the title replaces it",
+             downloading the title again with the same codec and quality replaces it",
             report.total
         );
     }
@@ -1452,8 +1452,8 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
     if unreadable > 0 {
         eprintln!(
             "{unreadable} of {} tracked downloads are Widevine files whose audio key id \
-             cannot be read — truncated or damaged? The next `audible download` of the \
-             title replaces the file",
+             cannot be read — truncated or damaged? Downloading the title again with the \
+             same codec and quality replaces the file",
             report.total
         );
     }

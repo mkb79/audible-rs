@@ -201,6 +201,8 @@ pub(super) async fn run_cenc(
     // Written next to `out` and renamed on success: an existing output (a
     // file decrypted earlier) is only replaced by a complete new one.
     let staged = staged_output_path(out);
+    // What a killed earlier run left behind.
+    let _ = tokio::fs::remove_file(&staged).await;
     let cmd = match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
