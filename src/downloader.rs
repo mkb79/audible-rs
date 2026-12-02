@@ -553,22 +553,40 @@ async fn content_type_error(
     }
 }
 
-/// From this length on, a path segment or a query value of a signed URL is
-/// taken for a secret: the Widevine token is one long path segment.
-/// Directory and file names are shorter.
-const LONG_SEGMENT: usize = 24;
+/// A path segment or a query value with this many letters or digits in a
+/// row is taken for a token. Twelve is the last group of a UUID, so a UUID
+/// counts; product ids, ASINs and image ids have shorter runs.
+const TOKEN_RUN: usize = 12;
+
+/// A path segment or a query value of this length is taken for a token
+/// whatever it is made of (a percent-encoded token has only short runs).
+const TOKEN_LENGTH: usize = 64;
+
+/// Whether `part`, a path segment or a query value of a signed URL, looks
+/// like a token rather than a name. Names are short runs of letters and
+/// digits joined by `_`, `-` or `.`; a token (the Widevine JWT, a
+/// signature, a hash, a UUID) has a long unbroken run. Length alone does
+/// not tell them apart: the file name of an audio URL has 29 to 39
+/// characters.
+fn looks_like_token(part: &str) -> bool {
+    part.len() >= TOKEN_LENGTH
+        || part
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= TOKEN_RUN)
+}
 
 /// Removes the secret-bearing parts of `url` from `text`: the query (the
-/// CloudFront signature of an aaxc URL) and every long path segment (the
-/// Widevine token is one). Short segments — directory and file names —
-/// stay, they are what makes a quoted error page readable.
+/// CloudFront signature of an aaxc URL) and every path segment that
+/// [`looks_like_token`] (the Widevine token is one). The other segments —
+/// directory and file names — stay, they are what makes a quoted error
+/// page readable.
 fn scrub_url_secrets(text: &str, url: &reqwest::Url) -> String {
     let mut scrubbed = text.to_owned();
     let mut secrets: Vec<&str> = url
         .path_segments()
         .into_iter()
         .flatten()
-        .filter(|segment| segment.len() >= LONG_SEGMENT)
+        .filter(|segment| looks_like_token(segment))
         .collect();
     if let Some(query) = url.query().filter(|query| !query.is_empty()) {
         secrets.push(query);
@@ -577,7 +595,7 @@ fn scrub_url_secrets(text: &str, url: &reqwest::Url) -> String {
                 .split('&')
                 .filter_map(|pair| pair.split_once('='))
                 .map(|(_, value)| value)
-                .filter(|value| value.len() >= LONG_SEGMENT),
+                .filter(|value| looks_like_token(value)),
         );
     }
     // Longest first, so a secret containing a shorter one goes whole.
@@ -683,17 +701,16 @@ pub(crate) fn is_resume_artifact(name: &str) -> bool {
 }
 
 /// Reduces a content URL to what a log line may show: the host and the
-/// path, with every long path segment blanked. Signed URLs carry their
-/// secret in the query (CloudFront signature, aaxc) or in a **path segment**
-/// (the Widevine token). So the query never appears, nor do user info, port
-/// and fragment, and a segment of [`LONG_SEGMENT`] characters or more is
-/// taken for a token — the rule [`scrub_url_secrets`] has. The short
-/// segments that stay, directory and file names, say which object a
-/// transfer is about.
+/// path, with every path segment blanked that [`looks_like_token`]. Signed
+/// URLs carry their secret in the query (CloudFront signature, aaxc) or in
+/// a **path segment** (the Widevine token). So the query never appears, nor
+/// do user info, port and fragment. The segments that stay, directory and
+/// file names, say which object a transfer is about.
 ///
-/// The limit of that rule: a token shorter than [`LONG_SEGMENT`] in a path
-/// would be shown. The signed URLs known here have none — the aaxc
-/// signature is in the query, and the Widevine token is far longer.
+/// The limit of that rule: a token of fewer than [`TOKEN_RUN`] characters
+/// in a path would be shown, and so would one under [`TOKEN_LENGTH`] built
+/// of such short pieces only. The signed URLs known here have neither — the
+/// aaxc signature is in the query, and the Widevine token is a JWT.
 pub(crate) fn redact_url(url: &str) -> String {
     const UNPARSEABLE: &str = "<unparseable url>";
     let Ok(parsed) = url::Url::parse(url) else {
@@ -706,7 +723,7 @@ pub(crate) fn redact_url(url: &str) -> String {
     if parsed.path() != "/" {
         for segment in parsed.path_segments().into_iter().flatten() {
             shown.push('/');
-            shown.push_str(if segment.len() >= LONG_SEGMENT {
+            shown.push_str(if looks_like_token(segment) {
                 "<redacted>"
             } else {
                 segment
@@ -869,12 +886,14 @@ mod tests {
             "a".repeat(36)
         );
         let url = reqwest::Url::parse(&format!(
-            "https://cdn.example/{token}/book/1/cenc/book.mp4?Policy=abc&Signature={}",
+            "https://cdn.example/{token}/book/1/cenc/bk_test_000001_22_064-aac.mp4\
+             ?Policy=abc&Signature={}",
             "s".repeat(40)
         ))
         .unwrap();
         let page = format!(
-            "<Error>AccessDenied for /{token}/book/1/cenc/book.mp4?Policy=abc&Signature={0} \
+            "<Error>AccessDenied for /{token}/book/1/cenc/bk_test_000001_22_064-aac.mp4\
+             ?Policy=abc&Signature={0} \
              (Signature={0})</Error>",
             "s".repeat(40)
         );
@@ -883,7 +902,11 @@ mod tests {
         assert!(!scrubbed.contains(&"s".repeat(40)), "{scrubbed}");
         assert!(!scrubbed.contains("Policy=abc"), "{scrubbed}");
         assert!(scrubbed.contains("AccessDenied"), "{scrubbed}");
-        assert!(scrubbed.contains("/book/1/cenc/book.mp4"), "{scrubbed}");
+        // The file name has 29 characters: a name, not a token.
+        assert!(
+            scrubbed.contains("/book/1/cenc/bk_test_000001_22_064-aac.mp4"),
+            "{scrubbed}"
+        );
         // Nothing to scrub: unchanged.
         let plain = reqwest::Url::parse("https://cdn.example/book.mp4").unwrap();
         assert_eq!(scrub_url_secrets("plain text", &plain), "plain text");
@@ -910,13 +933,20 @@ mod tests {
     }
 
     #[test]
-    fn redact_keeps_the_host_and_the_short_path_segments() {
-        // The CloudFront signature of an aaxc URL sits in the query.
+    fn redact_keeps_host_and_path_names_and_blanks_tokens() {
+        // aaxc: the CloudFront signature sits in the query. The path holds
+        // names only, the file name with its 35 characters included.
         assert_eq!(
-            redact_url("https://cds.audible.de/dir/x.aaxc?Policy=secret&Signature=s"),
-            "cds.audible.de/dir/x.aaxc"
+            redact_url(&format!(
+                "https://cdn.example/bk_test_000001de/123456789/aax/2/\
+                 bk_test_000001de_ab_128_44100_2.aax\
+                 ?id=123e4567-e89b-12d3-a456-426614174000&Expires=1796228221\
+                 &Signature={}&Key-Pair-Id=APKAEXAMPLE0",
+                "s".repeat(344)
+            )),
+            "cdn.example/bk_test_000001de/123456789/aax/2/bk_test_000001de_ab_128_44100_2.aax"
         );
-        // The Widevine token sits in the path: a 36-char prefix followed by
+        // Widevine: the token sits in the path, a 36-char prefix followed by
         // a JWT (four dot-separated parts in one segment). User info, port
         // and fragment go as well.
         let token = format!(
@@ -924,19 +954,43 @@ mod tests {
             "a".repeat(36)
         );
         let redacted = redact_url(&format!(
-            "https://u:p@cdn.example:8443/{token}/segment-base/book/1/cenc/g1/book.mp4\
-             ?sidx=1&ss_sec=20#part"
+            "https://u:p@cdn.example:8443/{token}/segment-base/bk_test_000001/123456789/cenc/g1/\
+             bk_test_000001_22_064-aac.mp4?sidx=1&ss_sec=20#part"
         ));
         assert_eq!(
             redacted,
-            "cdn.example/<redacted>/segment-base/book/1/cenc/g1/book.mp4"
+            "cdn.example/<redacted>/segment-base/bk_test_000001/123456789/cenc/g1/\
+             bk_test_000001_22_064-aac.mp4"
         );
         assert!(!redacted.contains(&token), "{redacted}");
-        // The limit: one character below it a segment still counts as a name.
-        let (name, long) = ("n".repeat(LONG_SEGMENT - 1), "t".repeat(LONG_SEGMENT));
+        // A file named by a hash and a UUID in the path count as tokens; an
+        // image id does not.
         assert_eq!(
-            redact_url(&format!("https://cdn.example/{name}/{long}/")),
+            redact_url(
+                "https://cdn.example/1234-m-0123456789abcdef0123456789abcdef.mp3?source=feed"
+            ),
+            "cdn.example/<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://cdn.example/feed/123e4567-e89b-12d3-a456-426614174000/episode.mp3"),
+            "cdn.example/feed/<redacted>/episode.mp3"
+        );
+        assert_eq!(
+            redact_url("https://cdn.example/images/I/51abcDEFghL._SL500_.jpg"),
+            "cdn.example/images/I/51abcDEFghL._SL500_.jpg"
+        );
+        // The limits: one letter or digit below the run a segment is a name,
+        // and so is one of short runs below the length.
+        let (name, run) = ("n".repeat(TOKEN_RUN - 1), "t".repeat(TOKEN_RUN));
+        assert_eq!(
+            redact_url(&format!("https://cdn.example/{name}/{run}/")),
             format!("cdn.example/{name}/<redacted>/")
+        );
+        let (pieces, encoded) = ("ab-".repeat(21), "%AB".repeat(22));
+        assert_eq!((pieces.len(), encoded.len()), (TOKEN_LENGTH - 1, 66));
+        assert_eq!(
+            redact_url(&format!("https://cdn.example/{pieces}/{encoded}")),
+            format!("cdn.example/{pieces}/<redacted>")
         );
         // No path: the host alone.
         assert_eq!(redact_url("https://cdn.example"), "cdn.example");
