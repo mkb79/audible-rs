@@ -41,69 +41,77 @@ pub(super) async fn download_audio(
         ),
     );
 
-    // The on-disk extension follows the response Content-Type: the plain,
-    // DRM-free variants (`audio/mpeg` → .mp3, AAC-in-MP4 → .m4a) get their
-    // real extension; every aax variant stays .aaxc. Some podcast episodes
-    // are served as `audio/mp4` (AUD-159). The actual path is returned (the
-    // `.part` is renamed to it).
-    let (outcome, dest) = download_to_file(
-        client,
-        url,
-        &planned,
-        license.content_size,
-        force,
-        mp,
-        &[
-            "audio/aax",
-            "audio/vnd.audible.aax",
-            "audio/mpeg",
-            "audio/mp3",
-            "audio/mp4",
-            "audio/x-m4a",
-            "audio/audible",
-        ],
-        &[
-            ("audio/mpeg", "mp3"),
-            ("audio/mp3", "mp3"),
-            ("audio/mp4", "m4a"),
-            ("audio/x-m4a", "m4a"),
-        ],
-        // Gate a resumed partial on the license's content version (A9):
-        // a corrected re-release must not be resumed over old bytes.
-        license.version_tag().as_deref(),
-    )
-    .await?;
-    match outcome {
-        DownloadOutcome::AlreadyComplete => eprintln!("{} already complete", dest.display()),
-        DownloadOutcome::Downloaded => {}
-    }
+    // Under the destination's lock — the one a decrypt of this file holds
+    // as well: a forced download must not replace the file a decrypt is
+    // reading (and, with `--remove-source`, about to delete), and two
+    // downloads must not write the same partial file.
+    let lock_dir = super::download_lock_dir(ctx);
+    crate::downloader::cenc::with_target_lock(&lock_dir, &planned, || async {
+        // The on-disk extension follows the response Content-Type: the plain,
+        // DRM-free variants (`audio/mpeg` → .mp3, AAC-in-MP4 → .m4a) get their
+        // real extension; every aax variant stays .aaxc. Some podcast episodes
+        // are served as `audio/mp4` (AUD-159). The actual path is returned (the
+        // `.part` is renamed to it).
+        let (outcome, dest) = download_to_file(
+            client,
+            url,
+            &planned,
+            license.content_size,
+            force,
+            mp,
+            &[
+                "audio/aax",
+                "audio/vnd.audible.aax",
+                "audio/mpeg",
+                "audio/mp3",
+                "audio/mp4",
+                "audio/x-m4a",
+                "audio/audible",
+            ],
+            &[
+                ("audio/mpeg", "mp3"),
+                ("audio/mp3", "mp3"),
+                ("audio/mp4", "m4a"),
+                ("audio/x-m4a", "m4a"),
+            ],
+            // Gate a resumed partial on the license's content version (A9):
+            // a corrected re-release must not be resumed over old bytes.
+            license.version_tag().as_deref(),
+        )
+        .await?;
+        match outcome {
+            DownloadOutcome::AlreadyComplete => eprintln!("{} already complete", dest.display()),
+            DownloadOutcome::Downloaded => {}
+        }
 
-    // Key/iv sidecar next to the file (`<name>.voucher`), so the same quality
-    // keeps its own key. Regenerable from the stored license. Only the
-    // encrypted `.aaxc` downloads need one — plain media (mp3/m4a podcast
-    // episodes) is DRM-free and its license carries only an empty voucher, so
-    // write the sidecar only when the file actually stayed encrypted.
-    if let Some(sidecar) = crate::naming::sidecar_path(&dest) {
-        write_keyfile(client, license, &sidecar);
-    }
+        // Key/iv sidecar next to the file (`<name>.voucher`), so the same quality
+        // keeps its own key. Regenerable from the stored license. Only the
+        // encrypted `.aaxc` downloads need one — plain media (mp3/m4a podcast
+        // episodes) is DRM-free and its license carries only an empty voucher, so
+        // write the sidecar only when the file actually stayed encrypted.
+        if let Some(sidecar) = crate::naming::sidecar_path(&dest) {
+            write_keyfile(client, license, &sidecar);
+        }
 
-    let size = std::fs::metadata(&dest).ok().map(|m| m.len());
-    record_download(
-        ctx,
-        marketplace,
-        &license.asin,
-        Some(license),
-        "audio",
-        format.unwrap_or_default(),
-        "original",
-        request_kind,
-        &dest,
-        size,
-        no_db_write,
-    )
-    .await?;
+        let size = std::fs::metadata(&dest).ok().map(|m| m.len());
+        record_download(
+            ctx,
+            marketplace,
+            &license.asin,
+            Some(license),
+            "audio",
+            format.unwrap_or_default(),
+            "original",
+            request_kind,
+            &dest,
+            size,
+            no_db_write,
+        )
+        .await?;
 
-    Ok(dest.display().to_string())
+        Ok(dest.display().to_string())
+    })
+    .await
 }
 
 /// Decrypts the voucher and writes `{key, iv}` to `dest`. Skips (with a

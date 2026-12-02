@@ -123,10 +123,11 @@ async fn ffmpeg_version(path: &Path) -> Option<(u32, u32)> {
 /// Decrypts `aaxc` to `out` (lossless m4b) using the aaxc content `key`/`iv`.
 /// The m4b is written moov-first (faststart) like the source aaxc, so it
 /// plays before it is fully transferred (HTTP streaming, e.g. Audiobookshelf).
-/// Removes a partial output on failure; surfaces the tool's error (never the
-/// key/iv, which are only on argv).
+/// An existing `out` is replaced only by a complete new file (see
+/// [`execute`]); surfaces the tool's error (never the key/iv, which are only
+/// on argv).
 pub(super) async fn run(tool: &Tool, aaxc: &Path, key: &str, iv: &str, out: &Path) -> Result<()> {
-    let cmd = match tool {
+    execute(tool, out, |staged| match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
             cmd.arg("-f")
@@ -137,7 +138,7 @@ pub(super) async fn run(tool: &Tool, aaxc: &Path, key: &str, iv: &str, out: &Pat
                 .arg(iv)
                 .arg("--moov_faststart")
                 .arg("-o")
-                .arg(out);
+                .arg(staged);
             cmd
         }
         Tool::Ffmpeg(path) => {
@@ -158,39 +159,56 @@ pub(super) async fn run(tool: &Tool, aaxc: &Path, key: &str, iv: &str, out: &Pat
                 .arg("0")
                 .arg("-movflags")
                 .arg("+faststart")
-                .arg(out);
+                .arg(staged);
             cmd
         }
-    };
-    execute(cmd, tool, out).await
+    })
+    .await
 }
 
-/// Runs a prepared decrypt command and maps its outcome (audit 2026-07-18,
-/// D10 — the aaxc and CENC paths carried an identical tail): on a non-zero
-/// exit the partial output is removed and the error surfaces the tool's
-/// stderr/stdout. Stdin is null so the tool never blocks on a prompt.
-async fn execute(mut cmd: tokio::process::Command, tool: &Tool, out: &Path) -> Result<()> {
-    let output = cmd
+/// Runs a decrypt tool and maps its outcome (audit 2026-07-18, D10 — the
+/// aaxc and CENC paths carried an identical tail).
+///
+/// - `command` builds the tool's command line for the path it must write
+///   to: a staged sibling of `out` ([`staged_output_path`]), which replaces
+///   `out` only after the tool succeeded. An existing output — a file
+///   decrypted earlier — therefore survives a failed or killed run.
+/// - On a non-zero exit the staged file is removed and the error surfaces
+///   the tool's stderr/stdout.
+/// - Stdin is null so the tool never blocks on a prompt.
+/// - A run that is cancelled takes the tool with it: left alone it would
+///   keep writing the staged file of the next attempt.
+async fn execute(
+    tool: &Tool,
+    out: &Path,
+    command: impl FnOnce(&Path) -> tokio::process::Command,
+) -> Result<()> {
+    let staged = staged_output_path(out);
+    // What a killed earlier run left behind.
+    let _ = tokio::fs::remove_file(&staged).await;
+    let output = command(&staged)
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("could not run {}", tool.label()))?;
     if !output.status.success() {
-        let _ = tokio::fs::remove_file(out).await;
+        let _ = tokio::fs::remove_file(&staged).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let detail = pick_error(stderr.trim(), stdout.trim());
         bail!("{} failed ({}){detail}", tool.label(), output.status);
     }
-    Ok(())
+    tokio::fs::rename(&staged, out)
+        .await
+        .with_context(|| format!("moving the decrypted file to {}", out.display()))
 }
 
 /// Decrypts a CENC-encrypted MP4 (`input`) to `out` (lossless) using the
 /// Widevine content `kid`/`key` (both 32-hex-char / 16 bytes). The output is
-/// written moov-first (faststart), as in [`run`]. Removes a partial
-/// output on failure; the key is only on argv, never logged by us. Wired into
-/// the Widevine download flow in AUD-56e.
-#[allow(dead_code)]
+/// written moov-first (faststart), as in [`run`], and replaces an existing
+/// `out` only when complete (see [`execute`]); the key is only on argv,
+/// never logged by us.
 pub(super) async fn run_cenc(
     tool: &Tool,
     input: &Path,
@@ -198,12 +216,7 @@ pub(super) async fn run_cenc(
     key: &str,
     out: &Path,
 ) -> Result<()> {
-    // Written next to `out` and renamed on success: an existing output (a
-    // file decrypted earlier) is only replaced by a complete new one.
-    let staged = staged_output_path(out);
-    // What a killed earlier run left behind.
-    let _ = tokio::fs::remove_file(&staged).await;
-    let cmd = match tool {
+    execute(tool, out, |staged| match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
             cmd.arg("-f")
@@ -214,7 +227,7 @@ pub(super) async fn run_cenc(
                 .arg(key)
                 .arg("--moov_faststart")
                 .arg("-o")
-                .arg(&staged);
+                .arg(staged);
             cmd
         }
         Tool::Ffmpeg(path) => {
@@ -234,14 +247,11 @@ pub(super) async fn run_cenc(
                 .arg("0")
                 .arg("-movflags")
                 .arg("+faststart")
-                .arg(&staged);
+                .arg(staged);
             cmd
         }
-    };
-    execute(cmd, tool, &staged).await?;
-    tokio::fs::rename(&staged, out)
-        .await
-        .with_context(|| format!("moving the decrypted file to {}", out.display()))
+    })
+    .await
 }
 
 /// Marks the staged output of a decrypt in its file name.
@@ -418,36 +428,44 @@ async fn decrypt_aaxc(
         );
         return Ok(None);
     };
-    let Some((key, iv)) = read_keyfile(&voucher) else {
-        eprintln!(
-            "{asin}: cannot decrypt — no key/iv sidecar at {} (re-run with --kind audio)",
-            voucher.display()
-        );
-        return Ok(None);
-    };
 
-    eprintln!("decrypting {} with {} …", aaxc.display(), tool.label());
-    run(tool, aaxc, &key, &iv, &out)
-        .await
-        .with_context(|| format!("decrypting {}", aaxc.display()))?;
+    // Under the source's lock — the one its download holds as well: a
+    // second decrypt of the same file would share the staged output,
+    // `--remove-source` deletes the source, and the key must be the one of
+    // the file that is read.
+    let lock_dir = super::download_lock_dir(ctx);
+    crate::downloader::cenc::with_target_lock(&lock_dir, aaxc, || async {
+        let Some((key, iv)) = read_keyfile(&voucher) else {
+            eprintln!(
+                "{asin}: cannot decrypt — no key/iv sidecar at {} (re-run with --kind audio)",
+                voucher.display()
+            );
+            return Ok(None);
+        };
+        eprintln!("decrypting {} with {} …", aaxc.display(), tool.label());
+        run(tool, aaxc, &key, &iv, &out)
+            .await
+            .with_context(|| format!("decrypting {}", aaxc.display()))?;
 
-    let source_removed = settle_decrypted(&Decrypted {
-        ctx,
-        marketplace,
-        asin,
-        source: aaxc,
-        sidecar: &voucher,
-        out: &out,
-        format,
-        request_kind,
-        keep_source,
-        no_db_write,
+        let source_removed = settle_decrypted(&Decrypted {
+            ctx,
+            marketplace,
+            asin,
+            source: aaxc,
+            sidecar: &voucher,
+            out: &out,
+            format,
+            request_kind,
+            keep_source,
+            no_db_write,
+        })
+        .await?;
+        Ok(Some((
+            ("decrypted".into(), out.display().to_string()),
+            source_removed,
+        )))
     })
-    .await?;
-    Ok(Some((
-        ("decrypted".into(), out.display().to_string()),
-        source_removed,
-    )))
+    .await
 }
 
 /// A finished decrypt: what was decrypted into what.
@@ -778,45 +796,59 @@ mod tests {
         Some((major, minor))
     }
 
-    /// A decrypt writes next to its output and replaces it only on
-    /// success: a failed run keeps the previous file, and leaves no
-    /// partial behind.
+    /// A stand-in for a decrypt tool: a shell script that finds its output
+    /// path (the last argument) in `$last`.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn cenc_decrypt_replaces_the_output_only_on_success() {
+    fn tool_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
 
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nfor last; do :; done\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A decrypt writes next to its output and replaces it only on
+    /// success: a failed run keeps the previous file, and leaves no
+    /// partial behind — for the aaxc and the CENC runner alike.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decrypt_replaces_the_output_only_on_success() {
         let dir = tempfile::tempdir().unwrap();
-        // Stand-ins for ffmpeg: the output path is the last argument.
-        let script = |name: &str, body: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\nfor last; do :; done\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
-        let failing = script(
+        let failing = Tool::Ffmpeg(tool_script(
+            dir.path(),
             "fail",
             r#"printf partial > "$last"; echo "bad key" >&2; exit 1"#,
-        );
-        let working = script("ok", r#"printf new > "$last""#);
-        let input = dir.path().join("Book.cenc");
+        ));
+        let working = Tool::Ffmpeg(tool_script(dir.path(), "ok", r#"printf new > "$last""#));
+        let input = dir.path().join("Book.source");
         let out = dir.path().join("Book.m4b");
         std::fs::write(&input, b"encrypted").unwrap();
-        std::fs::write(&out, b"previous").unwrap();
-        let (kid, key) = ("00".repeat(16), "11".repeat(16));
+        let (first, second) = ("00".repeat(16), "11".repeat(16));
 
-        let error = run_cenc(&Tool::Ffmpeg(failing), &input, &kid, &key, &out)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("bad key"), "{error}");
-        assert_eq!(std::fs::read(&out).unwrap(), b"previous");
-        assert!(!staged_output_path(&out).exists());
+        for cenc in [true, false] {
+            let run_with = |tool| {
+                let (input, out, first, second) = (&input, &out, &first, &second);
+                async move {
+                    if cenc {
+                        run_cenc(tool, input, first, second, out).await
+                    } else {
+                        run(tool, input, first, second, out).await
+                    }
+                }
+            };
+            std::fs::write(&out, b"previous").unwrap();
+            let error = run_with(&failing).await.unwrap_err();
+            assert!(error.to_string().contains("bad key"), "{error}");
+            assert_eq!(std::fs::read(&out).unwrap(), b"previous");
+            assert!(!staged_output_path(&out).exists());
 
-        run_cenc(&Tool::Ffmpeg(working), &input, &kid, &key, &out)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"new");
-        assert!(!staged_output_path(&out).exists());
+            // A leftover of a killed run does not get in the way.
+            std::fs::write(staged_output_path(&out), b"stale").unwrap();
+            run_with(&working).await.unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"new");
+            assert!(!staged_output_path(&out).exists());
+        }
     }
 
     /// The staged name is a short hidden sibling that keeps the extension

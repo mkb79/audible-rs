@@ -87,8 +87,9 @@ pub enum DownloadError {
     /// data than announced, …). Nothing of it was appended.
     #[error("the server sent an unusable response: {0}")]
     Protocol(String),
-    /// Another process is downloading to the same destination.
-    #[error("a download to {} is already running", .0.display())]
+    /// Another process is downloading to the same destination, or
+    /// decrypting it.
+    #[error("a download or decrypt of {} is already running", .0.display())]
     Busy(PathBuf),
     /// The license or the signed URL has reached its deadline.
     #[error(transparent)]
