@@ -9,6 +9,23 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 This file is generated from the commit history by [git-cliff](https://git-cliff.org)
 — do not edit it by hand (see `cliff.toml`).
 
+## [0.1.0-alpha.11](https://github.com/mkb79/audible-rs/compare/v0.1.0-alpha.10..v0.1.0-alpha.11) - 2026-12-02
+
+### Fixed
+
+- *download*: Name a damaged or missing voucher instead of failing in the decrypt tool ([#160](https://github.com/mkb79/audible-rs/pull/160)) ([3f10eff](https://github.com/mkb79/audible-rs/commit/3f10eff1f0126ba21967f14c43ece31b25af1413))
+- *db*: Report unusable vouchers in downloads check and stop prune from dropping records it could not check ([#159](https://github.com/mkb79/audible-rs/pull/159)) ([77966bf](https://github.com/mkb79/audible-rs/commit/77966bfe17d077df847f104612bc26c23fc6729c))
+- *download*: Keep a failed decrypt or a second run from destroying audio files ([#157](https://github.com/mkb79/audible-rs/pull/157)) ([667a293](https://github.com/mkb79/audible-rs/commit/667a293aa06705762fc3c1f7daa67c43b44c7ac4))
+- *download*: Decrypt a recorded Widevine download in a later run ([#156](https://github.com/mkb79/audible-rs/pull/156)) ([0f44844](https://github.com/mkb79/audible-rs/commit/0f44844f7b9ea97fbf1b148f119b7287dde534f1))
+- *download*: Find and repair Widevine downloads stored with the wrong key ([#155](https://github.com/mkb79/audible-rs/pull/155)) ([fbd567c](https://github.com/mkb79/audible-rs/commit/fbd567c859bbfa9a2d3c8f6044fbb6bcd6bcc3f9))
+- *download*: Complete Widevine downloads that arrive in several HTTP ranges ([#154](https://github.com/mkb79/audible-rs/pull/154)) ([c979d51](https://github.com/mkb79/audible-rs/commit/c979d5123205d27815fb0892283257526a053248))
+- *download*: Decrypt Widevine AAC titles with the right key ([#153](https://github.com/mkb79/audible-rs/pull/153)) ([ef64353](https://github.com/mkb79/audible-rs/commit/ef64353f88cf173ecbedb7a32cc46dfbd92caf22))
+
+### Security
+
+- *security*: Keep decryption keys out of tool errors and ffmpeg report files ([#158](https://github.com/mkb79/audible-rs/pull/158)) ([53db0ea](https://github.com/mkb79/audible-rs/commit/53db0eafc9e73079f188727480f67c23c04f7f16))
+- *security*: Keep signed download URLs out of logs and error messages ([#151](https://github.com/mkb79/audible-rs/pull/151)) ([4a69d64](https://github.com/mkb79/audible-rs/commit/4a69d6419fd280f78e1512a035ad2f62fe594e7f))
+
 ## [0.1.0-alpha.10](https://github.com/mkb79/audible-rs/compare/v0.1.0-alpha.9..v0.1.0-alpha.10) - 2026-10-25
 
 ### Added
