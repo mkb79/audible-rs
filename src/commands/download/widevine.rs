@@ -120,6 +120,16 @@ pub(super) fn write_wvkey(path: &Path, key: &ContentKey) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+/// Test fixture: a valid sidecar for `kid` at `path`.
+#[cfg(test)]
+pub(crate) fn write_test_wvkey(path: &Path, kid: [u8; 16]) {
+    let key = ContentKey {
+        kid,
+        key: zeroize::Zeroizing::new(vec![0x0B; 16]),
+    };
+    write_wvkey(path, &key).unwrap();
+}
+
 /// What is wrong with a local CENC file and its `.wvkey` sidecar, checked
 /// offline: only the sidecar and the head of the file are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

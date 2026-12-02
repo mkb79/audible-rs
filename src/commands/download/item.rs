@@ -584,15 +584,10 @@ mod tests {
         let write_pair = |stem: &str, sidecar_kid: Option<[u8; 16]>| {
             std::fs::write(tmp.path().join(format!("{stem}.cenc")), cenc_file(KID_B, 8)).unwrap();
             if let Some(kid) = sidecar_kid {
-                std::fs::write(
-                    tmp.path().join(format!("{stem}.wvkey")),
-                    format!(
-                        r#"{{"kid":"{}","key":"{}"}}"#,
-                        hex::encode(kid),
-                        "0b".repeat(16)
-                    ),
-                )
-                .unwrap();
+                super::super::widevine::write_test_wvkey(
+                    &tmp.path().join(format!("{stem}.wvkey")),
+                    kid,
+                );
             }
         };
         write_pair("intact", Some(KID_B));

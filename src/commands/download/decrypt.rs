@@ -431,25 +431,18 @@ pub(super) async fn drop_original_record(
     content_format: &str,
     no_db_write: bool,
 ) -> Result<()> {
-    if no_db_write {
-        return Ok(());
-    }
-    let context = || {
-        format!(
-            "{asin}: the aaxc was decrypted and removed, but dropping its \
-             database record failed — the record now points at a deleted file"
-        )
-    };
-    let db = ctx.open_library_db().await.with_context(context)?;
-    let key = (
-        asin.to_owned(),
-        marketplace.to_owned(),
-        "audio".to_owned(),
-        content_format.to_owned(),
-        "original".to_owned(),
-    );
-    db.delete_downloads(vec![key]).await.with_context(context)?;
-    Ok(())
+    let failure = "the aaxc was decrypted and removed, but dropping its database record \
+                   failed — the record now points at a deleted file";
+    drop_audio_record(
+        ctx,
+        marketplace,
+        asin,
+        content_format,
+        "original",
+        no_db_write,
+        failure,
+    )
+    .await
 }
 
 /// Drops the `(audio, decrypted)` record of one format: the file it points
@@ -463,18 +456,41 @@ pub(super) async fn drop_decrypted_record(
     content_format: &str,
     no_db_write: bool,
 ) -> Result<()> {
+    let failure = "could not invalidate the record of the previously decrypted file";
+    drop_audio_record(
+        ctx,
+        marketplace,
+        asin,
+        content_format,
+        "decrypted",
+        no_db_write,
+        failure,
+    )
+    .await
+}
+
+/// Deletes one audio record (`variant` of `content_format`), unless
+/// `--no-db-write`. `failure` is what an error says after the ASIN.
+async fn drop_audio_record(
+    ctx: &Ctx,
+    marketplace: &str,
+    asin: &str,
+    content_format: &str,
+    variant: &str,
+    no_db_write: bool,
+    failure: &str,
+) -> Result<()> {
     if no_db_write {
         return Ok(());
     }
-    let context =
-        || format!("{asin}: could not invalidate the record of the previously decrypted file");
+    let context = || format!("{asin}: {failure}");
     let db = ctx.open_library_db().await.with_context(context)?;
     let key = (
         asin.to_owned(),
         marketplace.to_owned(),
         "audio".to_owned(),
         content_format.to_owned(),
-        "decrypted".to_owned(),
+        variant.to_owned(),
     );
     db.delete_downloads(vec![key]).await.with_context(context)?;
     Ok(())

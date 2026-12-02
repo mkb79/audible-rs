@@ -1659,36 +1659,31 @@ mod tests {
     /// and nothing on disk is changed.
     #[test]
     fn classify_checks_widevine_keys_offline() {
+        use crate::commands::download::widevine::write_test_wvkey;
         use crate::widevine::cenc::fixtures::cenc_file;
 
         const KID_A: [u8; 16] = [0xA1; 16];
         const KID_B: [u8; 16] = [0xB2; 16];
-        let wvkey = |kid: [u8; 16]| {
-            format!(
-                r#"{{"kid":"{}","key":"{}"}}"#,
-                hex::encode(kid),
-                "0b".repeat(16)
-            )
-        };
         let tmp = tempfile::tempdir().unwrap();
         let file = |name: &str| tmp.path().join(name);
-        // (stem, media, sidecar)
-        let cases: Vec<(&str, Vec<u8>, Option<String>)> = vec![
-            ("intact", cenc_file(KID_B, 8), Some(wvkey(KID_B))),
-            ("mismatch", cenc_file(KID_B, 8), Some(wvkey(KID_A))),
-            ("damaged", cenc_file(KID_B, 8), Some("{ torn".into())),
+        // (stem, media, key id of the sidecar)
+        let cases = [
+            ("intact", cenc_file(KID_B, 8), Some(KID_B)),
+            ("mismatch", cenc_file(KID_B, 8), Some(KID_A)),
+            ("damaged", cenc_file(KID_B, 8), Some(KID_B)),
             ("keyless", cenc_file(KID_B, 8), None),
-            ("unreadable", b"not an mp4".to_vec(), Some(wvkey(KID_B))),
+            ("unreadable", b"not an mp4".to_vec(), Some(KID_B)),
         ];
         let mut entries = Vec::new();
-        for (stem, media, sidecar) in &cases {
+        for (stem, media, sidecar_kid) in &cases {
             let path = file(&format!("{stem}.AAC_44_128.cenc"));
             std::fs::write(&path, media).unwrap();
-            if let Some(sidecar) = sidecar {
-                std::fs::write(file(&format!("{stem}.AAC_44_128.wvkey")), sidecar).unwrap();
+            if let Some(kid) = sidecar_kid {
+                write_test_wvkey(&file(&format!("{stem}.AAC_44_128.wvkey")), *kid);
             }
             entries.push(entry(path.display().to_string(), Some(media.len() as u64)));
         }
+        std::fs::write(file("damaged.AAC_44_128.wvkey"), b"{ torn").unwrap();
         // An aaxc never gets the Widevine check.
         std::fs::write(file("other.aaxc"), b"1234").unwrap();
         std::fs::write(file("other.voucher"), b"k").unwrap();
