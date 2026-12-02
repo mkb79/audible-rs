@@ -123,11 +123,10 @@ async fn ffmpeg_version(path: &Path) -> Option<(u32, u32)> {
 /// Decrypts `aaxc` to `out` (lossless m4b) using the aaxc content `key`/`iv`.
 /// The m4b is written moov-first (faststart) like the source aaxc, so it
 /// plays before it is fully transferred (HTTP streaming, e.g. Audiobookshelf).
-/// An existing `out` is replaced only by a complete new file (see
-/// [`execute`]); surfaces the tool's error (never the key/iv, which are only
-/// on argv).
+/// An existing `out` is replaced only by a complete new file; the tool's
+/// error is surfaced without the key/iv (see [`execute`]).
 pub(super) async fn run(tool: &Tool, aaxc: &Path, key: &str, iv: &str, out: &Path) -> Result<()> {
-    execute(tool, out, |staged| match tool {
+    execute(tool, out, &[key, iv], |staged| match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
             cmd.arg("-f")
@@ -174,13 +173,16 @@ pub(super) async fn run(tool: &Tool, aaxc: &Path, key: &str, iv: &str, out: &Pat
 ///   `out` only after the tool succeeded. An existing output — a file
 ///   decrypted earlier — therefore survives a failed or killed run.
 /// - On a non-zero exit the staged file is removed and the error surfaces
-///   the tool's stderr/stdout.
-/// - Stdin is null so the tool never blocks on a prompt.
+///   the tool's stderr/stdout, with every `secrets` value (the key material
+///   on the command line, which a tool or wrapper may echo) blanked out.
+/// - Stdin is null so the tool never blocks on a prompt, and `FFREPORT` is
+///   not passed on: ffmpeg's report file records the whole command line.
 /// - A run that is cancelled takes the tool with it: left alone it would
 ///   keep writing the staged file of the next attempt.
 async fn execute(
     tool: &Tool,
     out: &Path,
+    secrets: &[&str],
     command: impl FnOnce(&Path) -> tokio::process::Command,
 ) -> Result<()> {
     let staged = staged_output_path(out);
@@ -188,6 +190,7 @@ async fn execute(
     let _ = tokio::fs::remove_file(&staged).await;
     let output = command(&staged)
         .stdin(std::process::Stdio::null())
+        .env_remove("FFREPORT")
         .kill_on_drop(true)
         .output()
         .await
@@ -196,7 +199,7 @@ async fn execute(
         let _ = tokio::fs::remove_file(&staged).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = pick_error(stderr.trim(), stdout.trim());
+        let detail = redact_secrets(&pick_error(stderr.trim(), stdout.trim()), secrets);
         bail!("{} failed ({}){detail}", tool.label(), output.status);
     }
     tokio::fs::rename(&staged, out)
@@ -204,11 +207,37 @@ async fn execute(
         .with_context(|| format!("moving the decrypted file to {}", out.display()))
 }
 
+/// `text` with every occurrence of a secret replaced, in any letter case
+/// (the secrets are hex strings; a tool may print them in the other case).
+fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut redacted = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        let needle = secret.to_ascii_lowercase();
+        // ASCII lowercasing keeps every byte offset, so a match in the
+        // lowercased copy is the same range in the original.
+        let lowered = redacted.to_ascii_lowercase();
+        // One pass from left to right: what was put in is never searched
+        // again, so a damaged sidecar's "key" that happens to occur in the
+        // replacement cannot keep the loop going.
+        let mut result = String::with_capacity(redacted.len());
+        let mut copied = 0;
+        while let Some(found) = lowered[copied..].find(&needle) {
+            let at = copied + found;
+            result.push_str(&redacted[copied..at]);
+            result.push_str("<redacted>");
+            copied = at + needle.len();
+        }
+        result.push_str(&redacted[copied..]);
+        redacted = result;
+    }
+    redacted
+}
+
 /// Decrypts a CENC-encrypted MP4 (`input`) to `out` (lossless) using the
 /// Widevine content `kid`/`key` (both 32-hex-char / 16 bytes). The output is
 /// written moov-first (faststart), as in [`run`], and replaces an existing
-/// `out` only when complete (see [`execute`]); the key is only on argv,
-/// never logged by us.
+/// `out` only when complete; the key never reaches the error (see
+/// [`execute`]).
 pub(super) async fn run_cenc(
     tool: &Tool,
     input: &Path,
@@ -216,7 +245,7 @@ pub(super) async fn run_cenc(
     key: &str,
     out: &Path,
 ) -> Result<()> {
-    execute(tool, out, |staged| match tool {
+    execute(tool, out, &[key], |staged| match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
             cmd.arg("-f")
@@ -849,6 +878,46 @@ mod tests {
             assert_eq!(std::fs::read(&out).unwrap(), b"new");
             assert!(!staged_output_path(&out).exists());
         }
+    }
+
+    /// A tool (or a wrapper around it) that prints its command line must
+    /// not get the key material into the error — whatever case it uses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decrypt_errors_never_carry_the_key_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let echoing = Tool::Ffmpeg(tool_script(
+            dir.path(),
+            "echo-args",
+            r#"echo "invoked with: $*" >&2; echo "$*" | tr 'a-f' 'A-F' >&2; exit 1"#,
+        ));
+        let input = dir.path().join("Book.source");
+        let out = dir.path().join("Book.m4b");
+        std::fs::write(&input, b"encrypted").unwrap();
+        let (key, iv) = ("0a1b2c3d".repeat(4), "4e5f6a7b".repeat(4));
+        let kid = "99".repeat(16);
+
+        let aaxc = run(&echoing, &input, &key, &iv, &out).await.unwrap_err();
+        let cenc = run_cenc(&echoing, &input, &kid, &key, &out)
+            .await
+            .unwrap_err();
+        for error in [aaxc, cenc] {
+            let shown = format!("{error:#} / {error:?}").to_ascii_lowercase();
+            assert!(shown.contains("invoked with"), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(!shown.contains(&key), "{shown}");
+            assert!(!shown.contains(&iv), "{shown}");
+        }
+
+        assert_eq!(
+            redact_secrets("k=AB12 ab12", &["ab12", ""]),
+            "k=<redacted> <redacted>"
+        );
+        assert_eq!(redact_secrets("nothing here", &["ab12"]), "nothing here");
+        // A damaged sidecar's value that occurs in the replacement itself:
+        // replaced once per occurrence, and the pass ends.
+        assert_eq!(redact_secrets("bad", &["a"]), "b<redacted>d");
+        assert_eq!(redact_secrets("eded", &["ed"]), "<redacted><redacted>");
     }
 
     /// The staged name is a short hidden sibling that keeps the extension
