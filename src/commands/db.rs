@@ -1544,8 +1544,8 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
     if unreadable > 0 {
         eprintln!(
             "{unreadable} of {} tracked downloads are Widevine files whose audio key id \
-             cannot be read — truncated or damaged? Downloading the title again with the \
-             same codec and quality replaces the file",
+             cannot be read — not readable, truncated or damaged? Downloading the title \
+             again with the same codec and quality replaces the file",
             report.total
         );
     }
