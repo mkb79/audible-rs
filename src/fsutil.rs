@@ -59,6 +59,21 @@ pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     ))
 }
 
+/// The file name a [`unique_tmp_path`] temp name stands in for
+/// (`.<name>.tmp.<pid>.<8 hex digits>` → `<name>`), `None` for any other
+/// name. Lets directory scans recognize a writer's in-flight temp file.
+pub(crate) fn tmp_name_target(name: &str) -> Option<&str> {
+    let (rest, random) = name.strip_prefix('.')?.rsplit_once('.')?;
+    let (rest, pid) = rest.rsplit_once('.')?;
+    let target = rest.strip_suffix(".tmp")?;
+    let is_random = random.len() == 8
+        && random
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let is_pid = !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit());
+    (is_random && is_pid && !target.is_empty()).then_some(target)
+}
+
 /// Best-effort fsync of `path`'s parent directory, so the rename itself
 /// is durable. Errors are ignored: not every filesystem supports it, and
 /// the file content is already synced.
@@ -220,6 +235,28 @@ fn executable_candidates(dir: &Path, name: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmp_names_map_back_to_their_target() {
+        let tmp = unique_tmp_path(Path::new("/dl/Book.AAC_44_128.wvkey"));
+        let name = tmp.file_name().unwrap().to_str().unwrap();
+        assert_eq!(tmp_name_target(name), Some("Book.AAC_44_128.wvkey"));
+        assert_eq!(
+            tmp_name_target(".Book.wvkey.tmp.4711.0a1b2c3d"),
+            Some("Book.wvkey")
+        );
+        for other in [
+            "Book.wvkey",
+            "Book.wvkey.tmp.4711.0a1b2c3d",   // no leading dot
+            ".Book.wvkey.tmp.4711.0a1b2c3",   // 7 hex digits
+            ".Book.wvkey.tmp.4711.0A1B2C3D",  // upper case
+            ".Book.wvkey.tmp.pid.0a1b2c3d",   // pid not numeric
+            ".Book.wvkey.temp.4711.0a1b2c3d", // not `.tmp.`
+            "..tmp.4711.0a1b2c3d",            // empty target
+        ] {
+            assert_eq!(tmp_name_target(other), None, "{other}");
+        }
+    }
 
     /// A present, executable override wins and the fallback never runs.
     #[test]
