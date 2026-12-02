@@ -29,6 +29,9 @@ const DEFAULT_DEVICE_TYPE: &str = "A2CZJZGLK2JJVM";
 /// chapter titles).
 const CHAPTER_DRM_TYPE: &str = "Adrm";
 
+pub mod cenc;
+pub mod expiry;
+
 /// Errors raised while downloading a file.
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
@@ -79,6 +82,17 @@ pub enum DownloadError {
          file seems to have changed; the partial was discarded, retry to start clean"
     )]
     SizeMismatch { written: u64, expected: u64 },
+    /// A response that cannot be reconciled with the request or with the
+    /// data already on disk (missing or contradictory range headers, more
+    /// data than announced, …). Nothing of it was appended.
+    #[error("the server sent an unusable response: {0}")]
+    Protocol(String),
+    /// Another process is downloading to the same destination.
+    #[error("a download to {} is already running", .0.display())]
+    Busy(PathBuf),
+    /// The license or the signed URL has reached its deadline.
+    #[error(transparent)]
+    Expired(#[from] expiry::Expired),
 }
 
 impl From<reqwest::Error> for DownloadError {
@@ -693,11 +707,15 @@ fn part_path(dest: &Path) -> PathBuf {
 }
 
 /// Whether `name` is resume data of an in-progress `download`: the `.part`
-/// partial or its `.part.ver` version marker. The one home for the
-/// resume-suffix knowledge — `download orphans` consumes it, because resume
-/// data is reported but never deleted there.
+/// partial, its `.part.ver` version marker, or the temp file of an atomic
+/// marker write (`.<name>.part.ver.tmp.<pid>.<random>`). The one home for
+/// the resume-suffix knowledge — `download orphans` consumes it, because
+/// resume data is reported but never deleted there.
 pub(crate) fn is_resume_artifact(name: &str) -> bool {
-    name.ends_with(PART_SUFFIX) || name.ends_with(VERSION_MARKER_SUFFIX)
+    name.ends_with(PART_SUFFIX)
+        || name.ends_with(VERSION_MARKER_SUFFIX)
+        || crate::fsutil::tmp_name_target(name)
+            .is_some_and(|target| target.ends_with(VERSION_MARKER_SUFFIX))
 }
 
 /// Reduces a content URL to what a log line may show: the host and the
@@ -745,7 +763,9 @@ mod tests {
         let dest = Path::new("/dl/Book.AAX_44_128.aaxc");
         let part = part_path(dest);
         let marker = version_marker_path(&part);
-        for path in [&part, &marker] {
+        // The temp file the atomic marker writer actually creates.
+        let marker_tmp = crate::fsutil::unique_tmp_path(&marker);
+        for path in [&part, &marker, &marker_tmp] {
             let name = path.file_name().unwrap().to_string_lossy();
             assert!(is_resume_artifact(&name), "{name}");
         }
@@ -753,6 +773,13 @@ mod tests {
             "Book.AAX_44_128.aaxc",
             "Book.AAX_44_128.voucher",
             "Note.ver",
+            // Similar names that are no resume data: another target, or
+            // not the writer's temp-name shape.
+            ".Book.AAX_44_128.aaxc.tmp.4711.0a1b2c3d",
+            ".Notes.ver.tmp.4711.0a1b2c3d",
+            "Book.aaxc.part.ver.tmp.4711.0a1b2c3d",
+            ".Book.aaxc.part.ver.tmp.4711.xyz",
+            ".Book.aaxc.part.ver.tmp",
         ] {
             assert!(!is_resume_artifact(name), "{name}");
         }
@@ -805,9 +832,11 @@ mod tests {
                     "pdf_url": "https://cds.example/companion.pdf",
                     "content_reference": {
                         "acr": "CR!ABC", "version": "42", "sku": "SKU1",
+                        "file_version": "1",
                         "content_size_in_bytes": 123,
                     }
-                }
+                },
+                "expiration_date": "3000-01-01T00:00:00Z",
             }
         });
         let grant = parse_widevine_grant(&payload, "B01").expect("parses");
@@ -825,7 +854,30 @@ mod tests {
                 // (verified live), so a re-release changes it.
                 assert_eq!(license.acr.as_deref(), Some("CR!ABC"));
                 assert_eq!(license.version.as_deref(), Some("42"));
-                assert_eq!(license.version_tag().as_deref(), Some("CR!ABC:42"));
+                assert_eq!(
+                    license.identity(),
+                    Some(cenc::ContentIdentity {
+                        version_tag: "CR!ABC:42".into(),
+                        file_version: Some("1".into()),
+                    })
+                );
+                assert_eq!(
+                    license.expiration_date.as_deref(),
+                    Some("3000-01-01T00:00:00Z")
+                );
+                // Resume across runs needs both acr and version.
+                for (acr, version) in [
+                    (None, Some("42")),
+                    (Some("CR!ABC"), None),
+                    (Some(""), Some("42")),
+                ] {
+                    let partial = WidevineLicense {
+                        acr: acr.map(str::to_owned),
+                        version: version.map(str::to_owned),
+                        ..license.clone()
+                    };
+                    assert_eq!(partial.identity(), None);
+                }
             }
             WidevineGrant::Mpeg(_) => panic!("expected a Widevine grant"),
         }
@@ -919,7 +971,9 @@ mod tests {
             acr: Some("CR!ABC".into()),
             version: Some("42".into()),
             sku: None,
+            file_version: Some("1".into()),
             content_size: Some(20),
+            expiration_date: Some("3000-01-01T00:00:00Z".into()),
             pdf_url: Some("https://cdn.example/SECRET-TOKEN/book.pdf".into()),
         };
         let mpeg = MpegGrant {
@@ -1290,8 +1344,14 @@ pub struct WidevineLicense {
     pub version: Option<String>,
     /// SKU.
     pub sku: Option<String>,
-    /// Encrypted file size in bytes (cross-check for the derived quality).
+    /// File revision of the content (`content_reference.file_version`).
+    pub file_version: Option<String>,
+    /// Size of the encrypted media in bytes as the license states it. The
+    /// file the CDN serves is larger (it adds the segment index), so this
+    /// is a diagnostic value, not the transfer's completion criterion.
     pub content_size: Option<u64>,
+    /// `content_license.expiration_date` (RFC 3339), if the grant has one.
+    pub expiration_date: Option<String>,
     /// Companion PDF URL, if the title has one and `pdf_url` was requested.
     pub pdf_url: Option<String>,
 }
@@ -1305,7 +1365,9 @@ impl std::fmt::Debug for WidevineLicense {
             .field("acr", &self.acr)
             .field("version", &self.version)
             .field("sku", &self.sku)
+            .field("file_version", &self.file_version)
             .field("content_size", &self.content_size)
+            .field("expiration_date", &self.expiration_date)
             .field("pdf_url", &self.pdf_url.as_ref().map(|_| "<signed URL>"))
             .finish()
     }
@@ -1322,17 +1384,19 @@ impl std::fmt::Debug for MpegGrant {
 }
 
 impl WidevineLicense {
-    /// The content-version identity for CENC resume validation (A9):
-    /// `acr:version`. `None` when the grant carries neither.
-    pub fn version_tag(&self) -> Option<String> {
-        if self.acr.is_none() && self.version.is_none() {
-            return None;
+    /// What a CENC partial must belong to in order to be resumed in a later
+    /// program run. `None` unless the grant carries both `acr` and
+    /// `version`.
+    pub fn identity(&self) -> Option<cenc::ContentIdentity> {
+        match (&self.acr, &self.version) {
+            (Some(acr), Some(version)) if !acr.is_empty() && !version.is_empty() => {
+                Some(cenc::ContentIdentity {
+                    version_tag: format!("{acr}:{version}"),
+                    file_version: self.file_version.clone(),
+                })
+            }
+            _ => None,
         }
-        Some(format!(
-            "{}:{}",
-            self.acr.as_deref().unwrap_or(""),
-            self.version.as_deref().unwrap_or("")
-        ))
     }
 }
 
@@ -1439,7 +1503,9 @@ fn parse_widevine_grant(
             acr: reference.acr,
             version: reference.version,
             sku: reference.sku,
+            file_version: reference.file_version,
             content_size,
+            expiration_date: license["expiration_date"].as_str().map(str::to_owned),
             // Same `pdf_url` rule as the aaxc path (content_metadata,
             // top-level fallback) — one home, D6.
             pdf_url: crate::models::content::pdf_url_from_license(license, Some(metadata)),

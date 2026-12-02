@@ -144,6 +144,11 @@ protox = "0.9"
 [dev-dependencies]
 insta = "1.47"
 wiremock = "0.6"
+# HTTP/2 test server for the CENC transfer's stream-error case (issue #150):
+# reqwest only speaks h2 as a client. Declared here because nothing else
+# guarantees the feature.
+hyper = { version = "1.10", features = ["server", "http1", "http2"] }
+bytes = "1"
 
 # Argon2id with production parameters (64 MiB) is unusably slow in
 # unoptimized test builds.

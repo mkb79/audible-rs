@@ -18,7 +18,7 @@ pub struct ContentReference {
     pub acr: Option<String>,
     /// Content version.
     pub version: Option<String>,
-    /// File version (aaxc only; the Widevine grant carries none).
+    /// File version. Both the aaxc and the Widevine grant carry one.
     pub file_version: Option<String>,
     /// Stock-keeping unit.
     pub sku: Option<String>,
