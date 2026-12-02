@@ -534,13 +534,11 @@ async fn content_type_error(
     expected: &[&str],
 ) -> DownloadError {
     let message = if is_text_like(got) {
-        let body: String = response
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(300)
-            .collect();
+        // An error page may quote the request back; the signed parts of
+        // the URL must not ride along into the error message.
+        let url = response.url().clone();
+        let body = scrub_url_secrets(&response.text().await.unwrap_or_default(), &url);
+        let body: String = body.chars().take(300).collect();
         if is_multipart_message(&body) {
             return DownloadError::MultipartTitle(body.trim().to_owned());
         }
@@ -553,6 +551,37 @@ async fn content_type_error(
         got: got.to_owned(),
         message,
     }
+}
+
+/// Removes the secret-bearing parts of `url` from `text`: the query (the
+/// CloudFront signature of an aaxc URL) and every long path segment (the
+/// Widevine token is one). Short segments — directory and file names —
+/// stay, they are what makes a quoted error page readable.
+fn scrub_url_secrets(text: &str, url: &reqwest::Url) -> String {
+    const LONG_SEGMENT: usize = 24;
+    let mut scrubbed = text.to_owned();
+    let mut secrets: Vec<&str> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| segment.len() >= LONG_SEGMENT)
+        .collect();
+    if let Some(query) = url.query().filter(|query| !query.is_empty()) {
+        secrets.push(query);
+        secrets.extend(
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(_, value)| value)
+                .filter(|value| value.len() >= LONG_SEGMENT),
+        );
+    }
+    // Longest first, so a secret containing a shorter one goes whole.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    for secret in secrets {
+        scrubbed = scrubbed.replace(secret, "<redacted>");
+    }
+    scrubbed
 }
 
 // Single-line bar templates, widest first. Narrow terminals (phones over
@@ -804,6 +833,53 @@ mod tests {
             part_path(Path::new("/a/Book.aaxc")),
             Path::new("/a/Book.aaxc.part")
         );
+    }
+
+    #[test]
+    fn error_page_snippets_lose_the_signed_url_parts() {
+        let token = format!(
+            "{}.eyJhbGciOiJ4In0.eyJleHAiOjF9.c2lnbmF0dXJl",
+            "a".repeat(36)
+        );
+        let url = reqwest::Url::parse(&format!(
+            "https://cdn.example/{token}/book/1/cenc/book.mp4?Policy=abc&Signature={}",
+            "s".repeat(40)
+        ))
+        .unwrap();
+        let page = format!(
+            "<Error>AccessDenied for /{token}/book/1/cenc/book.mp4?Policy=abc&Signature={0} \
+             (Signature={0})</Error>",
+            "s".repeat(40)
+        );
+        let scrubbed = scrub_url_secrets(&page, &url);
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains(&"s".repeat(40)), "{scrubbed}");
+        assert!(!scrubbed.contains("Policy=abc"), "{scrubbed}");
+        assert!(scrubbed.contains("AccessDenied"), "{scrubbed}");
+        assert!(scrubbed.contains("/book/1/cenc/book.mp4"), "{scrubbed}");
+        // Nothing to scrub: unchanged.
+        let plain = reqwest::Url::parse("https://cdn.example/book.mp4").unwrap();
+        assert_eq!(scrub_url_secrets("plain text", &plain), "plain text");
+    }
+
+    #[test]
+    fn grant_debug_output_hides_signed_urls() {
+        let license = WidevineLicense {
+            mpd_url: "https://cdn.example/SECRET-TOKEN/book.mpd".into(),
+            acr: Some("CR!ABC".into()),
+            version: Some("42".into()),
+            sku: None,
+            content_size: Some(20),
+            pdf_url: Some("https://cdn.example/SECRET-TOKEN/book.pdf".into()),
+        };
+        let mpeg = MpegGrant {
+            offline_url: "https://cdn.example/SECRET-TOKEN/book.mp3".into(),
+            content_format: "MPEG".into(),
+            content_size: None,
+        };
+        let printed = format!("{license:?} {license:#?} {mpeg:?}");
+        assert!(!printed.contains("SECRET-TOKEN"), "{printed}");
+        assert!(printed.contains("CR!ABC"), "{printed}");
     }
 
     #[test]
@@ -1103,7 +1179,7 @@ pub async fn request_license(
 
 /// A granted Widevine (DASH/CENC) license: the MPD URL plus the metadata we
 /// record. The content keys come later (`drmlicense` + the Widevine client).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WidevineLicense {
     /// `content_license.license_response` — the DASH MPD URL.
     pub mpd_url: String,
@@ -1117,6 +1193,31 @@ pub struct WidevineLicense {
     pub content_size: Option<u64>,
     /// Companion PDF URL, if the title has one and `pdf_url` was requested.
     pub pdf_url: Option<String>,
+}
+
+// The URLs are signed — `Debug` must not print them (same rule as the
+// FairPlay grant).
+impl std::fmt::Debug for WidevineLicense {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WidevineLicense")
+            .field("mpd_url", &"<signed URL>")
+            .field("acr", &self.acr)
+            .field("version", &self.version)
+            .field("sku", &self.sku)
+            .field("content_size", &self.content_size)
+            .field("pdf_url", &self.pdf_url.as_ref().map(|_| "<signed URL>"))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MpegGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MpegGrant")
+            .field("offline_url", &"<signed URL>")
+            .field("content_format", &self.content_format)
+            .field("content_size", &self.content_size)
+            .finish()
+    }
 }
 
 impl WidevineLicense {
@@ -1136,7 +1237,7 @@ impl WidevineLicense {
 
 /// A Mpeg fallback grant from a `[Widevine, Mpeg]` request — a plain, DRM-free
 /// MP3 `offline_url` (podcasts / titles with no Widevine or aax asset).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MpegGrant {
     /// Direct MP3 download URL.
     pub offline_url: String,

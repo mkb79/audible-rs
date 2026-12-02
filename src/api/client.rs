@@ -425,7 +425,9 @@ impl Client {
     /// auth; the caller adds a `Range` header and streams the response.
     /// This is internal download plumbing, not exposed to plugins.
     pub async fn authed_get(&self, url: &str) -> Result<reqwest::RequestBuilder, ApiError> {
-        let parsed = Url::parse(url).map_err(|_| ApiError::InvalidPath(url.to_owned()))?;
+        // Content URLs are signed: an unparseable one must not be quoted.
+        let parsed = Url::parse(url)
+            .map_err(|_| ApiError::InvalidPath("<unparseable content URL>".to_owned()))?;
         let path_and_query = match parsed.query() {
             Some(query) => format!("{}?{query}", parsed.path()),
             None => parsed.path().to_owned(),

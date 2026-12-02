@@ -596,4 +596,41 @@ async fn cenc_body_errors_never_carry_the_signed_url() {
     assert!(chain.contains("download transfer failed"), "{chain}");
     assert!(!chain.contains(&token), "{chain}");
     assert!(!chain.contains("ss_sec"), "{chain}");
+    // The failure really came from the body: the partial is only created
+    // once the response headers were accepted.
+    assert!(dir.path().join("Book.cenc.part").exists());
+}
+
+/// An error page that quotes the request back must not carry the token
+/// into the error message.
+#[tokio::test]
+async fn cenc_error_pages_never_carry_the_signed_url() {
+    let token = path_token();
+    let server = MockServer::start().await;
+    let echoed = token.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |request: &Request| {
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/html")
+                .set_body_string(format!("<h1>Denied</h1> {} {echoed}", request.url))
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = download_cenc_to_file(
+        &format!("{}/{token}/book.mp4?sidx=1&ss_sec=20", server.uri()),
+        &dir.path().join("Book.cenc"),
+        None,
+        false,
+        None,
+        &["audio/mp4"],
+        None,
+    )
+    .await
+    .unwrap_err();
+    let chain = format!("{err} / {err:?}");
+    assert!(chain.contains("Denied"), "{chain}");
+    assert!(!chain.contains(&token), "{chain}");
+    assert!(!chain.contains("ss_sec"), "{chain}");
 }
