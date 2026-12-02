@@ -45,7 +45,7 @@ jobs:
     # Map the chosen target to its runner, mirroring release.yml: MSVC on
     # windows-latest, musl on ubuntu (arm64 for aarch64), Apple targets on the
     # arm64 macOS runner (the Intel one cross-compiles there).
-    runs-on: ${{ fromJSON('{"x86_64-pc-windows-msvc":"windows-latest","x86_64-unknown-linux-musl":"ubuntu-22.04","aarch64-unknown-linux-musl":"ubuntu-22.04-arm","x86_64-apple-darwin":"macos-14","aarch64-apple-darwin":"macos-14"}')[inputs.target] }}
+    runs-on: ${{ fromJSON('{"x86_64-pc-windows-msvc":"windows-latest","x86_64-unknown-linux-musl":"ubuntu-22.04","aarch64-unknown-linux-musl":"ubuntu-22.04-arm","x86_64-apple-darwin":"macos-26","aarch64-apple-darwin":"macos-26"}')[inputs.target] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
