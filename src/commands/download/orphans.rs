@@ -47,12 +47,13 @@ pub(super) fn orphans_command() -> clap::Command {
 }
 
 /// Whether `name` belongs to a download that is (or was) in flight: resume
-/// data, or the temp file of an atomic `.wvkey` key-sidecar write. Such
-/// files are reported, never offered for deletion — removing one under a
-/// running download would break it.
+/// data, the temp file of an atomic `.wvkey` key-sidecar write, or the
+/// staged output of a decrypt. Such files are reported, never offered for
+/// deletion — removing one under a running download would break it.
 fn is_in_progress_artifact(name: &str) -> bool {
     crate::downloader::is_resume_artifact(name)
         || crate::fsutil::tmp_name_target(name).is_some_and(|target| target.ends_with(".wvkey"))
+        || super::decrypt::is_staged_output(name)
 }
 
 /// Result of one download-dir walk.
@@ -447,6 +448,10 @@ mod tests {
             // Same shape for another target, or not the writer's shape → orphans.
             &dl_dir.join(".Stray.txt.tmp.4711.0a1b2c3d"),
             &dl_dir.join("Stray.wvkey.tmp.4711.0a1b2c3d"),
+            // The staged output of a decrypt: in progress. A file that only
+            // resembles one → orphan.
+            &dl_dir.join(".0123456789abcdef.decrypting.m4b"),
+            &dl_dir.join(".Stray.decrypting.m4b"),
         ] {
             std::fs::write(path, b"x").unwrap();
         }
@@ -494,6 +499,7 @@ mod tests {
         assert_eq!(
             orphans,
             [
+                ".Stray.decrypting.m4b",
                 ".Stray.txt.tmp.4711.0a1b2c3d",
                 "Stray.AAC_44_131.wvkey",
                 "Stray.m4b",
@@ -509,12 +515,13 @@ mod tests {
         assert_eq!(
             resume,
             [
+                ".0123456789abcdef.decrypting.m4b",
                 ".Resume.AAC_44_131.wvkey.tmp.4711.0a1b2c3d",
                 "Resume.aaxc.part",
                 "Resume.aaxc.part.ver",
             ]
         );
-        assert_eq!(scan.total, 11);
+        assert_eq!(scan.total, 13);
     }
 
     /// An unreadable account database aborts the scan instead of reporting

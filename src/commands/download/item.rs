@@ -127,7 +127,7 @@ pub(super) async fn download_one(
     // Set when a recorded Widevine original still has work for the Widevine
     // path (issue #150): its key or file needs repair, or `--decrypt` has
     // not produced its decrypted file yet. The audio target then stays.
-    let mut rework_widevine = false;
+    let mut rework_widevine: Option<widevine::RecordedCenc> = None;
     if !plan.force && !plan.no_db_write {
         rework_widevine = skip_already_downloaded(
             ctx,
@@ -152,7 +152,7 @@ pub(super) async fn download_one(
     // downloadable aaxc asset (aaxc licenserequest → 000307/acr:null — e.g. an
     // AYCL/Plus title Audible now serves via Widevine only) falls back to it,
     // which is what makes the aaxc attempt below the detection for it.
-    let mut widevine_audio = plan.widevine || rework_widevine;
+    let mut widevine_audio = plan.widevine || rework_widevine.is_some();
 
     // A license only ever serves the aaxc audio download: PDFs load from the
     // companion-file URL without one (AUD-103), chapters and covers come from
@@ -251,6 +251,7 @@ pub(super) async fn download_one(
                     plan.no_db_write,
                     plan.decrypt,
                     plan.keep_source,
+                    rework_widevine.as_ref(),
                     plan.mp,
                 )
                 .await?;
@@ -383,8 +384,8 @@ pub(super) async fn download_one(
 /// "not recorded" — reading it that way silently re-downloaded whole
 /// libraries after one transient SQLite failure.
 ///
-/// Returns `true` when the audio target stays because a recorded Widevine
-/// original has work left for the Widevine path ([`WidevineRework`]).
+/// Returns the recorded Widevine original that has work left for the
+/// Widevine path ([`WidevineRework`]) — the audio target then stays.
 async fn skip_already_downloaded(
     ctx: &Ctx,
     marketplace: &str,
@@ -392,13 +393,13 @@ async fn skip_already_downloaded(
     targets: &mut BTreeSet<Artifact>,
     audio_request_kinds: &[String],
     decrypt: bool,
-) -> Result<bool> {
+) -> Result<Option<widevine::RecordedCenc>> {
     let db = ctx
         .open_library_db()
         .await
         .context("could not consult the download records (skip check)")?;
     let mut keep = BTreeSet::new();
-    let mut rework_widevine = false;
+    let mut rework_widevine = None;
     let audio_records = |variant: &'static str| {
         db.download_records_variant(
             asin.to_owned(),
@@ -450,7 +451,7 @@ async fn skip_already_downloaded(
                 Vec::new()
             };
             let rework = recorded_cenc_rework(&originals, &decrypted, audio_request_kinds, decrypt);
-            if let Some(rework) = rework {
+            if let Some((rework, record)) = rework {
                 let reason = match rework {
                     WidevineRework::Repair(CencPairProblem::SidecarMissing) => {
                         "needs repair (its key sidecar is missing)"
@@ -469,7 +470,10 @@ async fn skip_already_downloaded(
                 eprintln!(
                     "{asin}: the recorded Widevine download {reason} — taking the Widevine path"
                 );
-                rework_widevine = true;
+                rework_widevine = Some(widevine::RecordedCenc {
+                    path: PathBuf::from(&record.file_path),
+                    content_format: record.content_format.clone(),
+                });
                 keep.insert(target);
                 continue;
             }
@@ -498,16 +502,16 @@ enum WidevineRework {
 }
 
 /// What is left to do for the recorded Widevine originals (`.cenc`) that
-/// this request would resolve to and whose file is still on disk. `None`
-/// when every such pair is intact and — with `decrypt` — decrypted, or when
-/// the source was removed on purpose (`--remove-source`): then the record
-/// alone decides, as before.
-fn recorded_cenc_rework(
-    originals: &[crate::db::DownloadRecord],
+/// this request would resolve to and whose file is still on disk, and the
+/// record it concerns. `None` when every such pair is intact and — with
+/// `decrypt` — decrypted, or when the source was removed on purpose
+/// (`--remove-source`): then the record alone decides, as before.
+fn recorded_cenc_rework<'a>(
+    originals: &'a [crate::db::DownloadRecord],
     decrypted: &[crate::db::DownloadRecord],
     audio_request_kinds: &[String],
     decrypt: bool,
-) -> Option<WidevineRework> {
+) -> Option<(WidevineRework, &'a crate::db::DownloadRecord)> {
     let on_disk = || {
         originals
             .iter()
@@ -517,20 +521,23 @@ fn recorded_cenc_rework(
                 path.extension().is_some_and(|ext| ext == "cenc") && path.is_file()
             })
     };
-    let problem = on_disk().find_map(|record| {
+    let broken = on_disk().find_map(|record| {
         super::widevine::check_cenc_pair(Path::new(&record.file_path))
             .into_iter()
             .next()
+            .map(|problem| (WidevineRework::Repair(problem), record))
     });
-    if let Some(problem) = problem {
-        return Some(WidevineRework::Repair(problem));
+    if broken.is_some() || !decrypt {
+        return broken;
     }
-    let undecrypted = |record: &crate::db::DownloadRecord| {
+    let undecrypted = |record: &&crate::db::DownloadRecord| {
         !decrypted
             .iter()
             .any(|done| done.content_format == record.content_format)
     };
-    (decrypt && on_disk().any(undecrypted)).then_some(WidevineRework::Decrypt)
+    on_disk()
+        .find(undecrypted)
+        .map(|record| (WidevineRework::Decrypt, record))
 }
 
 /// Whether a specific artifact variant (`kind` + `content_format`) is
@@ -656,7 +663,9 @@ mod tests {
         let kinds = vec!["widevine-aac-high".to_owned(), "mpeg".to_owned()];
         let rework = |originals: &[crate::db::DownloadRecord]| {
             recorded_cenc_rework(originals, &[], &kinds, false)
+                .map(|(rework, record)| (rework, record.file_path.clone()))
         };
+        let at = |name: &str| tmp.path().join(name).display().to_string();
 
         // An intact pair, a removed source and other formats: plain skip.
         let fine = [
@@ -666,14 +675,23 @@ mod tests {
         ];
         assert_eq!(rework(&fine), None);
 
-        // Each kind of broken pair is found …
+        // Each kind of broken pair is found, with the record it is about …
         assert_eq!(
-            rework(&[original("mismatch.cenc", "widevine-aac-high")]),
-            Some(WidevineRework::Repair(CencPairProblem::KeyMismatch))
+            rework(&[
+                original("intact.cenc", "widevine-aac-high"),
+                original("mismatch.cenc", "widevine-aac-high"),
+            ]),
+            Some((
+                WidevineRework::Repair(CencPairProblem::KeyMismatch),
+                at("mismatch.cenc")
+            ))
         );
         assert_eq!(
             rework(&[original("keyless.cenc", "widevine-aac-high")]),
-            Some(WidevineRework::Repair(CencPairProblem::SidecarMissing))
+            Some((
+                WidevineRework::Repair(CencPairProblem::SidecarMissing),
+                at("keyless.cenc")
+            ))
         );
         // … but only for a record this request resolves to.
         assert_eq!(
@@ -712,28 +730,30 @@ mod tests {
         let same_format = [record("book.m4b", "AAC_44_128", "decrypted")];
         let other_format = [record("other.m4b", "XHE_44_137", "decrypted")];
 
+        let rework = |originals: &[crate::db::DownloadRecord],
+                      decrypted: &[crate::db::DownloadRecord],
+                      decrypt: bool| {
+            recorded_cenc_rework(originals, decrypted, &kinds, decrypt)
+                .map(|(rework, record)| (rework, record.file_path.clone()))
+        };
+        let book = Some((
+            WidevineRework::Decrypt,
+            tmp.path().join("book.cenc").display().to_string(),
+        ));
+
         // Without `--decrypt` the intact pair is simply skipped.
-        assert_eq!(recorded_cenc_rework(&on_disk, &[], &kinds, false), None);
+        assert_eq!(rework(&on_disk, &[], false), None);
         // With it, a missing decrypted file of this format is work to do …
-        assert_eq!(
-            recorded_cenc_rework(&on_disk, &[], &kinds, true),
-            Some(WidevineRework::Decrypt)
-        );
-        assert_eq!(
-            recorded_cenc_rework(&on_disk, &other_format, &kinds, true),
-            Some(WidevineRework::Decrypt)
-        );
+        assert_eq!(rework(&on_disk, &[], true), book);
+        assert_eq!(rework(&on_disk, &other_format, true), book);
         // … a recorded one is not.
-        assert_eq!(
-            recorded_cenc_rework(&on_disk, &same_format, &kinds, true),
-            None
-        );
+        assert_eq!(rework(&on_disk, &same_format, true), None);
         // A source removed on purpose and an aaxc stay with the old rules.
         let untouched = [
             record("removed.cenc", "AAC_44_128", "original"),
             record("book.aaxc", "AAX_44_128", "original"),
         ];
-        assert_eq!(recorded_cenc_rework(&untouched, &[], &kinds, true), None);
+        assert_eq!(rework(&untouched, &[], true), None);
     }
 
     #[test]

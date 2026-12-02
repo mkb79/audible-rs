@@ -200,6 +200,28 @@ async fn remote_track_kid(content_url: &str, expiry: &Expiry) -> Result<[u8; 16]
     cenc::track_kid(&head).context("reading the audio track's key id from the content file")
 }
 
+/// A recorded Widevine original the Widevine path works on again: a pair
+/// to repair, or a file to decrypt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecordedCenc {
+    /// The recorded path of the encrypted file.
+    pub(super) path: PathBuf,
+    /// The format it was recorded under.
+    pub(super) content_format: String,
+}
+
+/// Where the encrypted file of this run goes: `planned`, unless a recorded
+/// original of the same format is worked on again — that one keeps its
+/// place. The file name template or `--dir` may have changed since it was
+/// downloaded, and a repair under the new name would leave the broken pair,
+/// and the record of what was decrypted from it, behind.
+fn cenc_destination(planned: PathBuf, recorded: Option<&RecordedCenc>, format: &str) -> PathBuf {
+    match recorded {
+        Some(recorded) if recorded.content_format == format => recorded.path.clone(),
+        _ => planned,
+    }
+}
+
 /// Everything the CENC download of one title needs besides the license keys.
 struct CencJob<'a> {
     /// The stream the MPD describes.
@@ -366,6 +388,7 @@ pub(super) async fn download_audio_widevine(
     no_db_write: bool,
     decrypt: Option<&Tool>,
     keep_source: bool,
+    recorded: Option<&RecordedCenc>,
     mp: Option<&MultiProgress>,
 ) -> Result<(Vec<(String, String)>, Option<String>)> {
     // Atmos needs Widevine L1; an L3 CDM is denied ec+3/ac-4 at drmlicense.
@@ -443,13 +466,23 @@ pub(super) async fn download_audio_widevine(
         super::request_kind::resolved(super::request_kind::Grant::Widevine, xhe, quality);
 
     // 2. content key (+ `.wvkey` sidecar next to the encrypted file).
-    let enc_path = join_relative(
+    let planned = join_relative(
         dir,
         &format!(
             "{base}{}",
             crate::naming::artifact_suffix("audio", &format, "cenc")
         ),
     );
+    if let Some(recorded) = recorded.filter(|recorded| recorded.content_format != format) {
+        eprintln!(
+            "{asin}: the title is now delivered as {format} — the recorded {} download \
+             at {} cannot be worked on. Delete that file and run \
+             `audible db downloads prune` to drop its record",
+            recorded.content_format,
+            recorded.path.display()
+        );
+    }
+    let enc_path = cenc_destination(planned, recorded, &format);
     // The key-sidecar location comes from the shared extension map
     // (AUD-99) — the same rule reorganize/orphans/remove follow.
     let wvkey_path =
@@ -526,41 +559,48 @@ pub(super) async fn download_audio_widevine(
             eprintln!("{asin}: skipping decrypt — {format} already decrypted (use --force)");
             return Ok((written, pdf_url));
         }
-        let out = join_relative(
-            dir,
-            &format!(
-                "{base}{}",
-                crate::naming::artifact_suffix("audio", &format, decrypted_ext(&stream.codec))
-            ),
-        );
-        let kid = hex::encode(key.kid);
-        let key_hex = hex::encode(&*key.key);
-        eprintln!("decrypting {} with {} …", enc_dest.display(), tool.label());
-        super::decrypt::run_cenc(tool, &enc_dest, &kid, &key_hex, &out)
-            .await
-            .with_context(|| format!("decrypting {}", enc_dest.display()))?;
-        let out_size = std::fs::metadata(&out).ok().map(|meta| meta.len());
-        super::item::record_download(
-            ctx,
-            marketplace,
-            asin,
-            None,
-            "audio",
-            &format,
-            "decrypted",
-            &request_kind,
-            &out,
-            out_size,
-            no_db_write,
-        )
-        .await?;
+        // Next to the encrypted file — the same name the planned path
+        // gives (`<base>.<format>.<ext>`), and the place of an earlier
+        // output when a recorded original is worked on again.
+        let out = enc_dest.with_extension(decrypted_ext(&stream.codec));
+        // Under the destination's lock again: the decrypt reads the pair
+        // and, with `--remove-source`, deletes it. No transfer of this file
+        // and no second decrypt (which would share the staged output) may
+        // run meanwhile.
+        with_target_lock(&lock_dir, &enc_dest, || async {
+            let kid = hex::encode(key.kid);
+            let key_hex = hex::encode(&*key.key);
+            eprintln!("decrypting {} with {} …", enc_dest.display(), tool.label());
+            super::decrypt::run_cenc(tool, &enc_dest, &kid, &key_hex, &out)
+                .await
+                .with_context(|| format!("decrypting {}", enc_dest.display()))?;
+            let out_size = std::fs::metadata(&out).ok().map(|meta| meta.len());
+            super::item::record_download(
+                ctx,
+                marketplace,
+                asin,
+                None,
+                "audio",
+                &format,
+                "decrypted",
+                &request_kind,
+                &out,
+                out_size,
+                no_db_write,
+            )
+            .await?;
 
-        // `--remove-source` drops the encrypted CENC (+ key) and its record.
+            // `--remove-source` drops the encrypted CENC (+ key) and its record.
+            if !keep_source {
+                let _ = tokio::fs::remove_file(&enc_dest).await;
+                let _ = tokio::fs::remove_file(&wvkey_path).await;
+                super::decrypt::drop_original_record(ctx, marketplace, asin, &format, no_db_write)
+                    .await?;
+            }
+            anyhow::Ok(())
+        })
+        .await?;
         if !keep_source {
-            let _ = tokio::fs::remove_file(&enc_dest).await;
-            let _ = tokio::fs::remove_file(&wvkey_path).await;
-            super::decrypt::drop_original_record(ctx, marketplace, asin, &format, no_db_write)
-                .await?;
             written.clear();
         }
         // The m4b is the decrypted artifact — same label as the aaxc
@@ -1093,6 +1133,29 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, DownloadOutcome::Downloaded));
         assert_eq!(std::fs::read(&path).unwrap(), scenario.media);
+    }
+
+    /// A recorded original that is worked on again keeps its place — but
+    /// only when the title is still delivered in its format.
+    #[test]
+    fn recorded_original_keeps_its_destination() {
+        let planned = PathBuf::from("/new/Title.AAC_44_128.cenc");
+        let recorded = RecordedCenc {
+            path: PathBuf::from("/old/Titel.AAC_44_128.cenc"),
+            content_format: "AAC_44_128".into(),
+        };
+        assert_eq!(
+            cenc_destination(planned.clone(), Some(&recorded), "AAC_44_128"),
+            recorded.path
+        );
+        assert_eq!(
+            cenc_destination(planned.clone(), Some(&recorded), "AAC_44_131"),
+            planned
+        );
+        assert_eq!(
+            cenc_destination(planned.clone(), None, "AAC_44_128"),
+            planned
+        );
     }
 
     /// The offline pair check that `db downloads check` and the pre-skip

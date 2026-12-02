@@ -244,16 +244,38 @@ pub(super) async fn run_cenc(
         .with_context(|| format!("moving the decrypted file to {}", out.display()))
 }
 
+/// Marks the staged output of a decrypt in its file name.
+const STAGED_WORD: &str = "decrypting";
+
 /// The temp path a decrypt writes to before it replaces `out`: a hidden
-/// sibling that keeps the extension, which the tools derive the container
-/// format from.
+/// sibling `.<tag>.decrypting.<ext>`. The tag is derived from the output's
+/// name, so the path stays short whatever the title's length, is the same
+/// on every run (a leftover is found and replaced) and differs per output.
+/// The extension stays: the tools derive the container format from it.
 fn staged_output_path(out: &Path) -> PathBuf {
-    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
-    let name = match out.extension() {
-        Some(ext) => format!(".{stem}.decrypting.{}", ext.to_string_lossy()),
-        None => format!(".{stem}.decrypting"),
+    use sha2::Digest as _;
+    let name = out.file_name().unwrap_or_default();
+    let tag = hex::encode(&sha2::Sha256::digest(name.as_encoded_bytes())[..8]);
+    let staged = match out.extension() {
+        Some(ext) => format!(".{tag}.{STAGED_WORD}.{}", ext.to_string_lossy()),
+        None => format!(".{tag}.{STAGED_WORD}"),
     };
-    out.with_file_name(name)
+    out.with_file_name(staged)
+}
+
+/// Whether `name` is the staged output of a decrypt — one that is running,
+/// or one a killed run left behind (the next decrypt of that file replaces
+/// it).
+pub(super) fn is_staged_output(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let (Some(""), Some(tag), Some(word)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    tag.len() == 16
+        && tag.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && word == STAGED_WORD
+        // Nothing, or exactly the extension.
+        && parts.count() <= 1
 }
 
 /// Runs the decrypt step for one item (AUD-27): turns its downloaded audio
@@ -668,11 +690,46 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!staged_output_path(&out).exists());
-        // The staged name keeps the extension the tools pick the format by.
-        assert_eq!(
+    }
+
+    /// The staged name is a short hidden sibling that keeps the extension
+    /// the tools pick the format by — also for a title at the name limit.
+    #[test]
+    fn staged_output_names_are_short_stable_and_recognizable() {
+        let long = format!("/dl/{}.AAC_44_128.m4b", "t".repeat(230));
+        for out in [
+            "/dl/Book.AAC_44_128.m4b",
+            "/dl/Book.AC4_48_326.mp4",
+            long.as_str(),
+        ] {
+            let out = Path::new(out);
+            let staged = staged_output_path(out);
+            assert_eq!(staged.parent(), out.parent());
+            assert_eq!(staged.extension(), out.extension());
+            let name = staged.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() <= 40, "{name}");
+            assert!(is_staged_output(name), "{name}");
+            assert_eq!(staged, staged_output_path(out), "stable across runs");
+        }
+        // An output without an extension (none exists today) is covered too.
+        let bare = staged_output_path(Path::new("/dl/Book"));
+        assert!(is_staged_output(
+            bare.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_ne!(
             staged_output_path(Path::new("/dl/Book.AAC_44_128.m4b")),
-            Path::new("/dl/.Book.AAC_44_128.decrypting.m4b")
+            staged_output_path(Path::new("/dl/Other.AAC_44_128.m4b"))
         );
+        for other in [
+            "Book.AAC_44_128.m4b",
+            ".Book.decrypting.m4b",
+            "0123456789abcdef.decrypting.m4b",
+            ".0123456789abcdef.m4b",
+            ".0123456789abcdef.decrypting.m4b.part",
+            ".0123456789ABCDEF.decrypting.m4b",
+        ] {
+            assert!(!is_staged_output(other), "{other}");
+        }
     }
 
     #[test]
