@@ -48,7 +48,7 @@ pub struct ContentIdentity {
 }
 
 /// One CENC transfer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct CencTransfer<'a> {
     /// The signed media URL.
     pub url: &'a str,
@@ -65,6 +65,19 @@ pub struct CencTransfer<'a> {
     pub identity: Option<&'a ContentIdentity>,
     /// Deadline check, consulted before every request.
     pub expiry: &'a Expiry,
+}
+
+// The URL is signed (its token is a path segment) — `Debug` must not
+// print it.
+impl std::fmt::Debug for CencTransfer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CencTransfer")
+            .field("url", &"<signed URL>")
+            .field("dest", &self.dest)
+            .field("replace", &self.replace)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A complete media file that is not published yet.
@@ -544,7 +557,7 @@ async fn run_transfer(
                     "the server rejects the resume offset — restarting from byte 0"
                 );
                 (restarted, offset, marker, migrating, accepted) = (true, 0, None, false, false);
-                known_total = None;
+                (known_total, etag) = (None, None);
                 continue;
             }
 
@@ -1588,6 +1601,68 @@ mod tests {
             (24, Some("B".to_owned()))
         );
         publish_body(&fixture, staged);
+    }
+
+    /// A restart after `416` forgets the old object's ETag: the new
+    /// object's ranges are compared with each other, not with it.
+    #[tokio::test]
+    async fn restart_after_416_forgets_the_old_etag() {
+        let fixture = Fixture::new(move |request: &Request| match requested_range(request) {
+            // The first range of the old object, then its offset is gone.
+            Some((12, None)) => ResponseTemplate::new(416),
+            Some((0, None)) => partial(BODY, 0, 7).insert_header("ETag", "\"new\""),
+            Some((start, None)) => partial(BODY, start, 23).insert_header("ETag", "\"new\""),
+            _ => ResponseTemplate::new(500),
+        })
+        .await;
+        fixture.partial(&[b'X'; 12], 30, None);
+        let staged = fixture.stage().await.unwrap();
+        assert_eq!(
+            fixture.ranges().await,
+            ["bytes=12-", "bytes=0-", "bytes=8-"]
+        );
+        publish_body(&fixture, staged);
+    }
+
+    /// A strong ETag that changes between two ranges of one transfer means
+    /// another object: one restart, then the new object's ranges agree.
+    #[tokio::test]
+    async fn changed_etag_restarts_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let fixture = Fixture::new(move |request: &Request| {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            let tag = if call == 0 { "\"old\"" } else { "\"new\"" };
+            match requested_range(request) {
+                Some((0, None)) => partial(BODY, 0, 7).insert_header("ETag", tag),
+                Some((start, None)) => partial(BODY, start, 23).insert_header("ETag", tag),
+                _ => ResponseTemplate::new(500),
+            }
+        })
+        .await;
+        let staged = fixture.stage().await.unwrap();
+        assert_eq!(
+            fixture.ranges().await,
+            ["bytes=0-", "bytes=8-", "bytes=0-", "bytes=8-"]
+        );
+        publish_body(&fixture, staged);
+
+        // Debug output of a transfer never shows its URL.
+        let url = format!("{}/SECRET-TOKEN/book.mp4", fixture.server.uri());
+        let expiry = Expiry::unknown();
+        let printed = format!(
+            "{:?}",
+            CencTransfer {
+                url: &url,
+                dest: &fixture.dest,
+                replace: false,
+                progress: None,
+                expected_content_type: &[],
+                identity: None,
+                expiry: &expiry,
+            }
+        );
+        assert!(!printed.contains("SECRET-TOKEN"), "{printed}");
     }
 
     /// `416` restarts at most once per call, with or without `bytes */N`.
