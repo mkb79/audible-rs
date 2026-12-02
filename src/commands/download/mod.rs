@@ -52,6 +52,8 @@ mod reorganize;
 pub(crate) mod request_kind;
 pub(crate) mod widevine;
 
+pub(crate) use decrypt::voucher_is_usable;
+
 /// Where the cross-process locks of download destinations live (see
 /// [`crate::downloader::cenc::with_target_lock`]).
 fn download_lock_dir(ctx: &Ctx) -> std::path::PathBuf {
