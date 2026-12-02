@@ -14,7 +14,7 @@ use super::pssh;
 const WIDEVINE_SCHEME_UUID: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 
 /// The single audio stream described by a Widevine MPD.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WidevineStream {
     /// Widevine PSSH init data (input to the license challenge).
     pub pssh_init_data: Vec<u8>,
@@ -24,6 +24,22 @@ pub struct WidevineStream {
     pub content_format: String,
     /// Raw `@codecs` (e.g. `mp4a.40.42`, `ac-4.02.02.00`).
     pub codec: String,
+}
+
+// The content URL is signed (its token is a path segment) — `Debug` must
+// not print it.
+impl std::fmt::Debug for WidevineStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WidevineStream")
+            .field(
+                "pssh_init_data",
+                &format_args!("<{} bytes>", self.pssh_init_data.len()),
+            )
+            .field("content_url", &"<signed URL>")
+            .field("content_format", &self.content_format)
+            .field("codec", &self.codec)
+            .finish()
+    }
 }
 
 /// Errors from MPD parsing.
@@ -162,6 +178,10 @@ mod tests {
         assert_eq!(s.pssh_init_data, vec![0x08, 0x01]);
         assert!(s.content_url.ends_with("bk_1_44_128-xhe.mp4?t=x"));
         assert!(s.content_url.starts_with("https://cdn.example/a/"));
+        // Debug shows neither the signed URL nor the PSSH bytes.
+        let printed = format!("{s:?}");
+        assert!(!printed.contains("cdn.example"), "{printed}");
+        assert!(printed.contains("XHE_44_137"), "{printed}");
     }
 
     #[test]

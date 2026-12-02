@@ -36,8 +36,13 @@ pub enum DownloadError {
     #[error(transparent)]
     Api(#[from] ApiError),
     /// The HTTP transfer failed.
+    ///
+    /// Always built through the `From` impl below, which strips the request
+    /// URL: content URLs are signed (a CloudFront query signature for aaxc,
+    /// a token **path segment** for Widevine), and `reqwest::Error` prints
+    /// its URL in `Display`.
     #[error("download transfer failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     /// Filesystem access failed.
     #[error("download IO failed: {0}")]
     Io(#[from] std::io::Error),
@@ -74,6 +79,12 @@ pub enum DownloadError {
          file seems to have changed; the partial was discarded, retry to start clean"
     )]
     SizeMismatch { written: u64, expected: u64 },
+}
+
+impl From<reqwest::Error> for DownloadError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
 
 /// Outcome of a resumable download.
@@ -523,13 +534,11 @@ async fn content_type_error(
     expected: &[&str],
 ) -> DownloadError {
     let message = if is_text_like(got) {
-        let body: String = response
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(300)
-            .collect();
+        // An error page may quote the request back; the signed parts of
+        // the URL must not ride along into the error message.
+        let url = response.url().clone();
+        let body = scrub_url_secrets(&response.text().await.unwrap_or_default(), &url);
+        let body: String = body.chars().take(300).collect();
         if is_multipart_message(&body) {
             return DownloadError::MultipartTitle(body.trim().to_owned());
         }
@@ -542,6 +551,59 @@ async fn content_type_error(
         got: got.to_owned(),
         message,
     }
+}
+
+/// A path segment or a query value with this many letters or digits in a
+/// row is taken for a token. Twelve is the last group of a UUID, so a UUID
+/// counts; product ids, ASINs and image ids have shorter runs.
+const TOKEN_RUN: usize = 12;
+
+/// A path segment or a query value of this length is taken for a token
+/// whatever it is made of (a percent-encoded token has only short runs).
+const TOKEN_LENGTH: usize = 64;
+
+/// Whether `part`, a path segment or a query value of a signed URL, looks
+/// like a token rather than a name. Names are short runs of letters and
+/// digits joined by `_`, `-` or `.`; a token (the Widevine JWT, a
+/// signature, a hash, a UUID) has a long unbroken run. Length alone does
+/// not tell them apart: the file name of an audio URL has 29 to 39
+/// characters.
+fn looks_like_token(part: &str) -> bool {
+    part.len() >= TOKEN_LENGTH
+        || part
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= TOKEN_RUN)
+}
+
+/// Removes the secret-bearing parts of `url` from `text`: the query (the
+/// CloudFront signature of an aaxc URL) and every path segment that
+/// [`looks_like_token`] (the Widevine token is one). The other segments —
+/// directory and file names — stay, they are what makes a quoted error
+/// page readable.
+fn scrub_url_secrets(text: &str, url: &reqwest::Url) -> String {
+    let mut scrubbed = text.to_owned();
+    let mut secrets: Vec<&str> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| looks_like_token(segment))
+        .collect();
+    if let Some(query) = url.query().filter(|query| !query.is_empty()) {
+        secrets.push(query);
+        secrets.extend(
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(_, value)| value)
+                .filter(|value| looks_like_token(value)),
+        );
+    }
+    // Longest first, so a secret containing a shorter one goes whole.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    for secret in secrets {
+        scrubbed = scrubbed.replace(secret, "<redacted>");
+    }
+    scrubbed
 }
 
 // Single-line bar templates, widest first. Narrow terminals (phones over
@@ -638,9 +700,37 @@ pub(crate) fn is_resume_artifact(name: &str) -> bool {
     name.ends_with(PART_SUFFIX) || name.ends_with(VERSION_MARKER_SUFFIX)
 }
 
-/// Drops the query string (CloudFront signature) from a URL for logging.
-fn redact_url(url: &str) -> String {
-    url.split('?').next().unwrap_or(url).to_owned()
+/// Reduces a content URL to what a log line may show: the host and the
+/// path, with every path segment blanked that [`looks_like_token`]. Signed
+/// URLs carry their secret in the query (CloudFront signature, aaxc) or in
+/// a **path segment** (the Widevine token). So the query never appears, nor
+/// do user info, port and fragment. The segments that stay, directory and
+/// file names, say which object a transfer is about.
+///
+/// The limit of that rule: a token of fewer than [`TOKEN_RUN`] characters
+/// in a path would be shown, and so would one under [`TOKEN_LENGTH`] built
+/// of such short pieces only. The signed URLs known here have neither — the
+/// aaxc signature is in the query, and the Widevine token is a JWT.
+pub(crate) fn redact_url(url: &str) -> String {
+    const UNPARSEABLE: &str = "<unparseable url>";
+    let Ok(parsed) = url::Url::parse(url) else {
+        return UNPARSEABLE.to_owned();
+    };
+    let Some(host) = parsed.host_str() else {
+        return UNPARSEABLE.to_owned();
+    };
+    let mut shown = host.to_owned();
+    if parsed.path() != "/" {
+        for segment in parsed.path_segments().into_iter().flatten() {
+            shown.push('/');
+            shown.push_str(if looks_like_token(segment) {
+                "<redacted>"
+            } else {
+                segment
+            });
+        }
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -790,11 +880,126 @@ mod tests {
     }
 
     #[test]
-    fn redact_strips_query() {
-        assert_eq!(
-            redact_url("https://cds.audible.de/x.aaxc?Policy=secret&Signature=s"),
-            "https://cds.audible.de/x.aaxc"
+    fn error_page_snippets_lose_the_signed_url_parts() {
+        let token = format!(
+            "{}.eyJhbGciOiJ4In0.eyJleHAiOjF9.c2lnbmF0dXJl",
+            "a".repeat(36)
         );
+        let url = reqwest::Url::parse(&format!(
+            "https://cdn.example/{token}/book/1/cenc/bk_test_000001_22_064-aac.mp4\
+             ?Policy=abc&Signature={}",
+            "s".repeat(40)
+        ))
+        .unwrap();
+        let page = format!(
+            "<Error>AccessDenied for /{token}/book/1/cenc/bk_test_000001_22_064-aac.mp4\
+             ?Policy=abc&Signature={0} \
+             (Signature={0})</Error>",
+            "s".repeat(40)
+        );
+        let scrubbed = scrub_url_secrets(&page, &url);
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains(&"s".repeat(40)), "{scrubbed}");
+        assert!(!scrubbed.contains("Policy=abc"), "{scrubbed}");
+        assert!(scrubbed.contains("AccessDenied"), "{scrubbed}");
+        // The file name has 29 characters: a name, not a token.
+        assert!(
+            scrubbed.contains("/book/1/cenc/bk_test_000001_22_064-aac.mp4"),
+            "{scrubbed}"
+        );
+        // Nothing to scrub: unchanged.
+        let plain = reqwest::Url::parse("https://cdn.example/book.mp4").unwrap();
+        assert_eq!(scrub_url_secrets("plain text", &plain), "plain text");
+    }
+
+    #[test]
+    fn grant_debug_output_hides_signed_urls() {
+        let license = WidevineLicense {
+            mpd_url: "https://cdn.example/SECRET-TOKEN/book.mpd".into(),
+            acr: Some("CR!ABC".into()),
+            version: Some("42".into()),
+            sku: None,
+            content_size: Some(20),
+            pdf_url: Some("https://cdn.example/SECRET-TOKEN/book.pdf".into()),
+        };
+        let mpeg = MpegGrant {
+            offline_url: "https://cdn.example/SECRET-TOKEN/book.mp3".into(),
+            content_format: "MPEG".into(),
+            content_size: None,
+        };
+        let printed = format!("{license:?} {license:#?} {mpeg:?}");
+        assert!(!printed.contains("SECRET-TOKEN"), "{printed}");
+        assert!(printed.contains("CR!ABC"), "{printed}");
+    }
+
+    #[test]
+    fn redact_keeps_host_and_path_names_and_blanks_tokens() {
+        // aaxc: the CloudFront signature sits in the query. The path holds
+        // names only, the file name with its 35 characters included.
+        assert_eq!(
+            redact_url(&format!(
+                "https://cdn.example/bk_test_000001de/123456789/aax/2/\
+                 bk_test_000001de_ab_128_44100_2.aax\
+                 ?id=123e4567-e89b-12d3-a456-426614174000&Expires=1796228221\
+                 &Signature={}&Key-Pair-Id=APKAEXAMPLE0",
+                "s".repeat(344)
+            )),
+            "cdn.example/bk_test_000001de/123456789/aax/2/bk_test_000001de_ab_128_44100_2.aax"
+        );
+        // Widevine: the token sits in the path, a 36-char prefix followed by
+        // a JWT (four dot-separated parts in one segment). User info, port
+        // and fragment go as well.
+        let token = format!(
+            "{}.eyJhbGciOiJ4In0.eyJleHAiOjF9.c2lnbmF0dXJl",
+            "a".repeat(36)
+        );
+        let redacted = redact_url(&format!(
+            "https://u:p@cdn.example:8443/{token}/segment-base/bk_test_000001/123456789/cenc/g1/\
+             bk_test_000001_22_064-aac.mp4?sidx=1&ss_sec=20#part"
+        ));
+        assert_eq!(
+            redacted,
+            "cdn.example/<redacted>/segment-base/bk_test_000001/123456789/cenc/g1/\
+             bk_test_000001_22_064-aac.mp4"
+        );
+        assert!(!redacted.contains(&token), "{redacted}");
+        // A file named by a hash and a UUID in the path count as tokens; an
+        // image id does not.
+        assert_eq!(
+            redact_url(
+                "https://cdn.example/1234-m-0123456789abcdef0123456789abcdef.mp3?source=feed"
+            ),
+            "cdn.example/<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://cdn.example/feed/123e4567-e89b-12d3-a456-426614174000/episode.mp3"),
+            "cdn.example/feed/<redacted>/episode.mp3"
+        );
+        assert_eq!(
+            redact_url("https://cdn.example/images/I/51abcDEFghL._SL500_.jpg"),
+            "cdn.example/images/I/51abcDEFghL._SL500_.jpg"
+        );
+        // The limits: one letter or digit below the run a segment is a name,
+        // and so is one of short runs below the length.
+        let (name, run) = ("n".repeat(TOKEN_RUN - 1), "t".repeat(TOKEN_RUN));
+        assert_eq!(
+            redact_url(&format!("https://cdn.example/{name}/{run}/")),
+            format!("cdn.example/{name}/<redacted>/")
+        );
+        let (pieces, encoded) = ("ab-".repeat(21), "%AB".repeat(22));
+        assert_eq!((pieces.len(), encoded.len()), (TOKEN_LENGTH - 1, 66));
+        assert_eq!(
+            redact_url(&format!("https://cdn.example/{pieces}/{encoded}")),
+            format!("cdn.example/{pieces}/<redacted>")
+        );
+        // No path: the host alone.
+        assert_eq!(redact_url("https://cdn.example"), "cdn.example");
+        assert_eq!(
+            redact_url("https://cdn.example/?Signature=s"),
+            "cdn.example"
+        );
+        assert_eq!(redact_url("not a url"), "<unparseable url>");
+        assert_eq!(redact_url("data:text/plain,secret"), "<unparseable url>");
     }
 
     #[test]
@@ -1075,7 +1280,7 @@ pub async fn request_license(
 
 /// A granted Widevine (DASH/CENC) license: the MPD URL plus the metadata we
 /// record. The content keys come later (`drmlicense` + the Widevine client).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WidevineLicense {
     /// `content_license.license_response` — the DASH MPD URL.
     pub mpd_url: String,
@@ -1089,6 +1294,31 @@ pub struct WidevineLicense {
     pub content_size: Option<u64>,
     /// Companion PDF URL, if the title has one and `pdf_url` was requested.
     pub pdf_url: Option<String>,
+}
+
+// The URLs are signed — `Debug` must not print them (same rule as the
+// FairPlay grant).
+impl std::fmt::Debug for WidevineLicense {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WidevineLicense")
+            .field("mpd_url", &"<signed URL>")
+            .field("acr", &self.acr)
+            .field("version", &self.version)
+            .field("sku", &self.sku)
+            .field("content_size", &self.content_size)
+            .field("pdf_url", &self.pdf_url.as_ref().map(|_| "<signed URL>"))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MpegGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MpegGrant")
+            .field("offline_url", &"<signed URL>")
+            .field("content_format", &self.content_format)
+            .field("content_size", &self.content_size)
+            .finish()
+    }
 }
 
 impl WidevineLicense {
@@ -1108,7 +1338,7 @@ impl WidevineLicense {
 
 /// A Mpeg fallback grant from a `[Widevine, Mpeg]` request — a plain, DRM-free
 /// MP3 `offline_url` (podcasts / titles with no Widevine or aax asset).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MpegGrant {
     /// Direct MP3 download URL.
     pub offline_url: String,

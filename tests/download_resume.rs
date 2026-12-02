@@ -511,3 +511,126 @@ async fn accepts_matching_content_type() {
     assert_eq!(outcome, DownloadOutcome::Downloaded);
     assert_eq!(std::fs::read(&dest).unwrap(), FULL);
 }
+
+/// A synthetic signed URL path token of the observed Widevine shape: a
+/// 36-char prefix followed by a JWT, all in one path segment.
+fn path_token() -> String {
+    format!(
+        "{}.eyJhbGciOiJ4In0.eyJleHAiOjF9.c2lnbmF0dXJl",
+        "a".repeat(36)
+    )
+}
+
+/// The signed token is part of the URL path, and `reqwest::Error` prints
+/// its URL — no download error may carry it (transport failure here:
+/// nothing listens on the port).
+#[tokio::test]
+async fn cenc_transport_errors_never_carry_the_signed_url() {
+    // A port nothing listens on: bind, note the address, release.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let token = path_token();
+    let url = format!("http://{addr}/{token}/book.mp4?sidx=1&ss_sec=20");
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = download_cenc_to_file(
+        &url,
+        &dir.path().join("Book.cenc"),
+        None,
+        false,
+        None,
+        &["audio/mp4"],
+        None,
+    )
+    .await
+    .unwrap_err();
+    let chain = format!("{err} / {err:?}");
+    assert!(chain.contains("download transfer failed"), "{chain}");
+    assert!(!chain.contains(&token), "{chain}");
+    assert!(!chain.contains("ss_sec"), "{chain}");
+}
+
+/// Same for a failure while the body is streaming (the connection drops
+/// before the announced length arrived).
+#[tokio::test]
+async fn cenc_body_errors_never_carry_the_signed_url() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut seen = Vec::new();
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&buf[..n]);
+        }
+        sock.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n\
+              Content-Range: bytes 0-23/24\r\nContent-Length: 24\r\n\r\n01234",
+        )
+        .await
+        .unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let token = path_token();
+    let dir = tempfile::tempdir().unwrap();
+    let err = download_cenc_to_file(
+        &format!("http://{addr}/{token}/book.mp4?sidx=1&ss_sec=20"),
+        &dir.path().join("Book.cenc"),
+        None,
+        false,
+        None,
+        &["audio/mp4"],
+        None,
+    )
+    .await
+    .unwrap_err();
+    let chain = format!("{err} / {err:?}");
+    assert!(chain.contains("download transfer failed"), "{chain}");
+    assert!(!chain.contains(&token), "{chain}");
+    assert!(!chain.contains("ss_sec"), "{chain}");
+    // The failure really came from the body: the partial is only created
+    // once the response headers were accepted.
+    assert!(dir.path().join("Book.cenc.part").exists());
+}
+
+/// An error page that quotes the request back must not carry the token
+/// into the error message.
+#[tokio::test]
+async fn cenc_error_pages_never_carry_the_signed_url() {
+    let token = path_token();
+    let server = MockServer::start().await;
+    let echoed = token.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |request: &Request| {
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/html")
+                .set_body_string(format!("<h1>Denied</h1> {} {echoed}", request.url))
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let err = download_cenc_to_file(
+        &format!("{}/{token}/book.mp4?sidx=1&ss_sec=20", server.uri()),
+        &dir.path().join("Book.cenc"),
+        None,
+        false,
+        None,
+        &["audio/mp4"],
+        None,
+    )
+    .await
+    .unwrap_err();
+    let chain = format!("{err} / {err:?}");
+    assert!(chain.contains("Denied"), "{chain}");
+    assert!(!chain.contains(&token), "{chain}");
+    assert!(!chain.contains("ss_sec"), "{chain}");
+}
