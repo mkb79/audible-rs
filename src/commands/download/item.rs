@@ -2,7 +2,7 @@
 //! [`download_one`] (skip logic, license choice, artifact loop, decrypt
 //! tail), the batch counters and the download-record bookkeeping.
 
-use super::widevine::CencPairProblem;
+use super::widevine::{CencPairProblem, CencRepair};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -429,9 +429,11 @@ async fn skip_already_downloaded(
         };
         if recorded && matches!(target, Artifact::Audio) {
             // A recorded Widevine original that is still on disk is checked
-            // against its key sidecar before it is skipped — locally, with
-            // no license request. A pair that does not fit goes through the
-            // Widevine path, which repairs the key or replaces the file.
+            // against its key sidecar and its recorded size before it is
+            // skipped — locally, with no license request. One that does not
+            // fit goes through the Widevine path, which repairs the key or
+            // replaces the file. (A re-encoded file is derived from one of
+            // these two variants and says nothing about the source.)
             let mut audio_records = Vec::new();
             for variant in ["original", "decrypted"] {
                 audio_records.extend(
@@ -445,18 +447,22 @@ async fn skip_already_downloaded(
                     .context("could not consult the download records (skip check)")?,
                 );
             }
-            if let Some((problem, record)) =
-                recorded_cenc_problem(&audio_records, audio_request_kinds)
+            if let Some((reason, record)) =
+                recorded_cenc_repair(&audio_records, audio_request_kinds)
             {
                 eprintln!(
                     "{asin}: the recorded Widevine download needs repair ({}) — \
                      taking the Widevine path",
-                    match problem {
-                        CencPairProblem::SidecarMissing => "its key sidecar is missing",
-                        CencPairProblem::SidecarInvalid => "its key sidecar is damaged",
-                        CencPairProblem::TrackUnreadable => "its audio key id cannot be read",
-                        CencPairProblem::KeyMismatch =>
+                    match reason {
+                        CencRepair::Pair(CencPairProblem::SidecarMissing) =>
+                            "its key sidecar is missing",
+                        CencRepair::Pair(CencPairProblem::SidecarInvalid) =>
+                            "its key sidecar is damaged",
+                        CencRepair::Pair(CencPairProblem::TrackUnreadable) =>
+                            "its audio key id cannot be read",
+                        CencRepair::Pair(CencPairProblem::KeyMismatch) =>
                             "its key sidecar does not belong to the audio",
+                        CencRepair::SizeChanged => "its file no longer has the recorded size",
                     }
                 );
                 repair_widevine = Some(widevine::RecordedCenc {
@@ -480,11 +486,11 @@ async fn skip_already_downloaded(
     Ok(repair_widevine)
 }
 
-/// The first problem of a recorded Widevine original (`.cenc`) that this
-/// request would resolve to and whose file is still on disk, with the
-/// record it concerns. `None` when every such pair is intact — or when the
-/// source was removed on purpose (`--remove-source`): then the record alone
-/// decides, as before.
+/// What has to be repaired on a recorded Widevine original (`.cenc`) that
+/// this request would resolve to and whose file is still on disk, with the
+/// record it concerns. `None` when every such download is intact — or when
+/// the source was removed on purpose (`--remove-source`): then the record
+/// alone decides, as before.
 ///
 /// `None` as well when the request is satisfied by a recorded download in
 /// another format: the title is delivered differently by now, or was
@@ -492,34 +498,32 @@ async fn skip_already_downloaded(
 /// asking for one on every run repairs nothing — `db downloads check`
 /// keeps listing it.
 ///
-/// `audio_records`: the title's audio records of both variants.
-fn recorded_cenc_problem<'a>(
+/// `audio_records`: the title's audio records, originals and decrypted.
+fn recorded_cenc_repair<'a>(
     audio_records: &'a [crate::db::DownloadRecord],
     audio_request_kinds: &[String],
-) -> Option<(CencPairProblem, &'a crate::db::DownloadRecord)> {
+) -> Option<(CencRepair, &'a crate::db::DownloadRecord)> {
     let cenc_on_disk = |record: &crate::db::DownloadRecord| {
         let path = Path::new(&record.file_path);
         record.variant == "original"
             && path.extension().is_some_and(|ext| ext == "cenc")
             && path.is_file()
     };
-    let first_problem = |record: &crate::db::DownloadRecord| {
-        super::widevine::check_cenc_pair(Path::new(&record.file_path))
-            .into_iter()
-            .next()
+    let repair = |record: &crate::db::DownloadRecord| {
+        super::widevine::cenc_repair_reason(Path::new(&record.file_path), record.file_size)
     };
     let requested = || {
         audio_records
             .iter()
             .filter(|record| audio_request_kinds.contains(&record.request_kind))
     };
-    let (problem, broken) = requested()
+    let (reason, broken) = requested()
         .filter(|record| cenc_on_disk(record))
-        .find_map(|record| first_problem(record).map(|problem| (problem, record)))?;
+        .find_map(|record| repair(record).map(|reason| (reason, record)))?;
     let satisfied_otherwise = requested()
         .filter(|record| record.content_format != broken.content_format)
-        .any(|record| !cenc_on_disk(record) || first_problem(record).is_none());
-    (!satisfied_otherwise).then_some((problem, broken))
+        .any(|record| !cenc_on_disk(record) || repair(record).is_none());
+    (!satisfied_otherwise).then_some((reason, broken))
 }
 
 /// Whether a specific artifact variant (`kind` + `content_format`) is
@@ -610,7 +614,7 @@ mod tests {
 
     /// The local pre-skip check for recorded Widevine originals.
     #[test]
-    fn recorded_cenc_problem_checks_only_matching_files_on_disk() {
+    fn recorded_cenc_repair_checks_only_matching_files_on_disk() {
         use crate::widevine::cenc::fixtures::cenc_file;
 
         const KID_A: [u8; 16] = [0xA1; 16];
@@ -649,8 +653,8 @@ mod tests {
         std::fs::write(tmp.path().join("book.aaxc"), b"1234").unwrap();
         let kinds = vec!["widevine-aac-high".to_owned(), "mpeg".to_owned()];
         let problem = |records: &[crate::db::DownloadRecord]| {
-            recorded_cenc_problem(records, &kinds)
-                .map(|(problem, record)| (problem, record.file_path.clone()))
+            recorded_cenc_repair(records, &kinds)
+                .map(|(reason, record)| (reason, record.file_path.clone()))
         };
 
         // An intact pair, a removed source and other formats: plain skip.
@@ -667,11 +671,31 @@ mod tests {
                 record("intact.cenc", "widevine-aac-high"),
                 record("mismatch.cenc", "widevine-aac-high"),
             ]),
-            Some((CencPairProblem::KeyMismatch, at("mismatch.cenc")))
+            Some((
+                CencRepair::Pair(CencPairProblem::KeyMismatch),
+                at("mismatch.cenc")
+            ))
         );
         assert_eq!(
             problem(&[record("keyless.cenc", "widevine-aac-high")]),
-            Some((CencPairProblem::SidecarMissing, at("keyless.cenc")))
+            Some((
+                CencRepair::Pair(CencPairProblem::SidecarMissing),
+                at("keyless.cenc")
+            ))
+        );
+        // A fitting pair whose file no longer has its recorded size: the
+        // Widevine path has to say whether it is whole.
+        let sized = |size| crate::db::DownloadRecord {
+            file_size: Some(size),
+            ..record("intact.cenc", "widevine-aac-high")
+        };
+        let size = std::fs::metadata(tmp.path().join("intact.cenc"))
+            .unwrap()
+            .len();
+        assert_eq!(problem(&[sized(size)]), None);
+        assert_eq!(
+            problem(&[sized(size + 1)]),
+            Some((CencRepair::SizeChanged, at("intact.cenc")))
         );
         // … but only for a record this request resolves to.
         assert_eq!(
@@ -684,7 +708,10 @@ mod tests {
         // whether the other one is an intact original, a decrypted file
         // whose source was removed, or a plain MP3.
         let broken = || record("mismatch.cenc", "widevine-aac-high");
-        let found = Some((CencPairProblem::KeyMismatch, at("mismatch.cenc")));
+        let found = Some((
+            CencRepair::Pair(CencPairProblem::KeyMismatch),
+            at("mismatch.cenc"),
+        ));
         for (name, kind, format, variant) in [
             ("intact.cenc", "widevine-aac-high", "AAC_44_134", "original"),
             ("gone.m4b", "widevine-aac-high", "AAC_44_134", "decrypted"),

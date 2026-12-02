@@ -687,6 +687,12 @@ pub(super) struct SourceChoice<'a> {
 /// be on disk as well; among them, and failing them among the rest,
 /// [`first_on_disk`] decides. With `--widevine` it is the on-disk `.cenc`
 /// of the request and nothing else.
+///
+/// A `.cenc` that cannot be decrypted as it is — its key sidecar does not
+/// fit, or the file no longer has its recorded size — is the last choice
+/// among the request's originals: a usable download of the request (the
+/// title in the format it is delivered in by now) must not wait behind
+/// it.
 fn decrypt_source(
     records: Vec<DownloadRecord>,
     choice: SourceChoice<'_>,
@@ -694,6 +700,13 @@ fn decrypt_source(
     let (requested, other): (Vec<_>, Vec<_>) = records
         .into_iter()
         .partition(|record| choice.kinds.contains(&record.request_kind));
+    let (mut requested, broken): (Vec<_>, Vec<_>) = requested.into_iter().partition(|record| {
+        let path = Path::new(&record.file_path);
+        !(record.file_path.ends_with(".cenc")
+            && path.is_file()
+            && super::widevine::cenc_repair_reason(path, record.file_size).is_some())
+    });
+    requested.extend(broken);
     if choice.widevine {
         return requested.into_iter().find(|record| {
             record.file_path.ends_with(".cenc") && Path::new(&record.file_path).exists()
@@ -975,6 +988,37 @@ mod tests {
         // … and nothing once its file is gone (`--remove-source`).
         std::fs::remove_file(&aac).unwrap();
         assert_eq!(source(all(), &forced, true), None);
+
+        // Two `.cenc` of the request — the title was delivered in another
+        // format since: the one whose key fits, wherever it is listed.
+        const KID: [u8; 16] = [0xB2; 16];
+        let newer = dir.path().join("A1.AAC_44_134.cenc");
+        std::fs::write(&newer, crate::widevine::cenc::fixtures::cenc_file(KID, 8)).unwrap();
+        super::super::widevine::write_test_wvkey(&newer.with_extension("wvkey"), KID);
+        std::fs::write(&aac, b"x").unwrap();
+        let records = vec![
+            record(&aac, "AAC_44_131", "widevine-aac-high"),
+            record(&newer, "AAC_44_134", "widevine-aac-high"),
+        ];
+        assert_eq!(source(records, &forced, true), Some(newer.clone()));
+        // The same for a fitting pair whose file lost bytes since it was
+        // recorded.
+        let older = dir.path().join("A1.AAC_44_128.cenc");
+        std::fs::copy(&newer, &older).unwrap();
+        super::super::widevine::write_test_wvkey(&older.with_extension("wvkey"), KID);
+        let size = std::fs::metadata(&older).unwrap().len();
+        let sized = |path: &Path, format: &str, size| DownloadRecord {
+            file_size: Some(size),
+            ..record(path, format, "widevine-aac-high")
+        };
+        let records = vec![
+            sized(&older, "AAC_44_128", size + 1),
+            sized(&newer, "AAC_44_134", size),
+        ];
+        assert_eq!(source(records, &forced, true), Some(newer.clone()));
+        // The broken one alone is still named — its decrypt says why not.
+        let records = vec![record(&aac, "AAC_44_131", "widevine-aac-high")];
+        assert_eq!(source(records, &forced, true), Some(aac.clone()));
     }
 
     /// `--remove-source` after a decrypt: the source goes with its key — but

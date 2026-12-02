@@ -153,6 +153,34 @@ pub(crate) fn check_cenc_pair(cenc_path: &Path) -> Vec<CencPairProblem> {
     cenc_pair_key(cenc_path).err().unwrap_or_default()
 }
 
+/// Why a recorded Widevine original cannot be used as it is on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CencRepair {
+    /// Its file and its key sidecar do not fit.
+    Pair(CencPairProblem),
+    /// The file no longer has the size it was recorded with. Whether it
+    /// lost its end or only the record is behind (a run that stopped right
+    /// after replacing the file) is for the Widevine path's size probe to
+    /// say; decrypting it unasked could record a shortened book.
+    SizeChanged,
+}
+
+/// What stands against using a recorded `.cenc` as it is on disk: its
+/// file/key pair, else its size against the record. `None`: nothing.
+pub(super) fn cenc_repair_reason(
+    cenc_path: &Path,
+    recorded_size: Option<u64>,
+) -> Option<CencRepair> {
+    if let Some(problem) = check_cenc_pair(cenc_path).into_iter().next() {
+        return Some(CencRepair::Pair(problem));
+    }
+    let on_disk = std::fs::metadata(cenc_path).ok().map(|meta| meta.len());
+    match (recorded_size, on_disk) {
+        (Some(recorded), Some(on_disk)) if recorded != on_disk => Some(CencRepair::SizeChanged),
+        _ => None,
+    }
+}
+
 /// The key of a local CENC file from its sidecar, once the pair is proven
 /// to fit — else everything that is wrong with it.
 fn cenc_pair_key(cenc_path: &Path) -> Result<ContentKey, Vec<CencPairProblem>> {
@@ -458,10 +486,10 @@ async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> 
 /// `--decrypt` for a recorded Widevine original that this run did not
 /// download: the file and its key sidecar are on disk, so it is decrypted
 /// locally — no grant, no license, no CDM. A pair that does not fit is
-/// left alone; repairing it is the download's job. So is a file that no
-/// longer has its recorded size: without a server to ask, that is the one
-/// sign of a file that lost its end, and decrypting it would record a
-/// shortened book as the whole one.
+/// left alone; repairing it is the download's job (the skip check sends it
+/// there). So is a file that no longer has its recorded size: without a
+/// server to ask, that is the one sign of a file that lost its end, and
+/// decrypting it would record a shortened book as the whole one.
 ///
 /// Returns what [`super::decrypt::decrypt_item`] returns.
 #[allow(clippy::too_many_arguments)]
@@ -485,9 +513,11 @@ pub(super) async fn decrypt_recorded(
     with_target_lock(lock_dir, enc, || async {
         // Checked under the lock: nothing changes the pair meanwhile.
         let Ok(key) = cenc_pair_key(enc) else {
+            // The download repairs such a pair before this point — unless
+            // the title is delivered in another format by now.
             eprintln!(
                 "{asin}: cannot decrypt {} — its key sidecar is missing or does not \
-                 fit the audio; download the title again to repair it",
+                 fit the audio (see `audible db downloads check`)",
                 enc.display()
             );
             return Ok(None);
