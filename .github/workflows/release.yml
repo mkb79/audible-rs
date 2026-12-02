@@ -128,13 +128,22 @@ jobs:
             runner: ubuntu-22.04-arm
             musl: true
           # macOS: Apple Silicon builds natively; the Intel target is
-          # cross-compiled on the same arm64 runner because GitHub retired
-          # the free x86_64 macOS runners (x86_64-apple-darwin is Tier 2
-          # with host tools since Rust 1.90 — still distributed via rustup).
+          # cross-compiled on the same arm64 runner (x86_64-apple-darwin is
+          # Tier 2 with host tools since Rust 1.90 — still distributed via
+          # rustup), as the Rust project builds its own Intel releases.
+          # GitHub's Intel runners (`macos-26-intel`) could build it
+          # natively, but the image after macOS 26 has none.
+          #
+          # The label names a macOS version on purpose: it fixes the Xcode
+          # and the SDK the binaries are linked against (CI runs on
+          # `macos-latest` instead). GitHub keeps the two latest macOS
+          # versions; once an image is retired (macos-14 on 2026-11-02) its
+          # jobs get no runner, and the label has to move on — here and in
+          # build-binary.yml.
           - target: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-26
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-26
           # Windows: MSVC, x86_64 only (arm64 later — AUD-190). windows-latest
           # already builds the crate green in CI; no extra toolchain needed.
           - target: x86_64-pc-windows-msvc

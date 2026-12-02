@@ -49,12 +49,17 @@ jobs:
   # macOS-only FairPlay module (AVFoundation via objc2, AUD-321). rustfmt,
   # by contrast, parses every branch regardless of target, so `fmt` stays
   # Linux-only.
+  #
+  # All three labels are `-latest`, here and in `test`: GitHub retires a
+  # pinned image at some point, and its jobs then get no runner (the macOS
+  # jobs stood still for a month on the retired `macos-14`). The release
+  # builds pin their macOS image instead — see release.yml.
   clippy:
     name: clippy
     strategy:
       fail-fast: false # one platform's failure must not abort the others
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
