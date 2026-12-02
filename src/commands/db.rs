@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::{Arg, ArgAction};
 
+use crate::commands::download::voucher_is_usable;
 use crate::commands::download::widevine::{CencPairProblem, check_cenc_pair};
 use crate::config::ctx::Ctx;
 use crate::db::{
@@ -160,7 +161,10 @@ impl super::Command for DbCommand {
                             )
                             .long_about(
                                 "List tracked downloads whose file is missing, has an \
-                                 unexpected size, or lacks its key sidecar. Widevine \
+                                 unexpected size, or lacks its key sidecar. A .voucher \
+                                 sidecar that cannot decrypt its aaxc is reported, \
+                                 and so is a file the file system does not let the \
+                                 check look at (such a record is never pruned). Widevine \
                                  downloads (.cenc) are also checked against their \
                                  .wvkey sidecar: a damaged sidecar, an audio key id \
                                  that cannot be read, and a sidecar holding the key of \
@@ -901,13 +905,23 @@ struct SizeMismatch {
     found: u64,
 }
 
-/// A tracked encrypted original whose derived key sidecar
-/// (`.voucher`/`.wvkey`) is gone — the audio exists but cannot be
-/// decrypted without it (AUD-106; sidecars have no DB row, AUD-99).
-struct SidecarMissing {
+/// A tracked encrypted original and the derived key sidecar
+/// (`.voucher`/`.wvkey`) a finding is about: it is gone, or it is a
+/// `.voucher` that cannot decrypt its aaxc. Either way the audio exists but
+/// cannot be decrypted (AUD-106; sidecars have no DB row, AUD-99).
+struct SidecarProblem {
     entry: DownloadEntry,
-    /// The missing sidecar path, derived from the recorded file.
+    /// The sidecar path, derived from the recorded file.
     sidecar: PathBuf,
+}
+
+/// A tracked download whose file could not be looked at: the file system
+/// refused (permissions, an I/O error). That says nothing about whether the
+/// file exists — it is not "missing", and never prunable.
+struct Unchecked {
+    entry: DownloadEntry,
+    /// Why the look failed.
+    error: std::io::ErrorKind,
 }
 
 /// A tracked Widevine original (`.cenc`) whose key sidecar or audio track
@@ -916,7 +930,7 @@ struct SidecarMissing {
 /// another key id.
 struct KeyProblem {
     entry: DownloadEntry,
-    /// What is wrong (never `SidecarMissing` — that is [`SidecarMissing`]).
+    /// What is wrong (never `SidecarMissing` — that is a [`SidecarProblem`]).
     problem: CencPairProblem,
     /// The artifact the finding is about: the sidecar, or the audio file
     /// when its track cannot be read.
@@ -926,14 +940,18 @@ struct KeyProblem {
 /// All tracked downloads, partitioned by on-disk state.
 struct DownloadsReport {
     total: usize,
-    /// Records whose file is gone.
+    /// Records whose file is gone — the only prunable category.
     missing: Vec<DownloadEntry>,
+    /// Records whose file could not be looked at.
+    unchecked: Vec<Unchecked>,
     /// Records whose file exists but has an unexpected size. Records
     /// without a stored size (manual `db downloads add`) are never here.
     mismatched: Vec<SizeMismatch>,
     /// Encrypted originals whose key sidecar is gone. A record can be
     /// here and in `mismatched` at once — two distinct problems.
-    sidecar_missing: Vec<SidecarMissing>,
+    sidecar_missing: Vec<SidecarProblem>,
+    /// aaxc originals whose `.voucher` is there but unusable.
+    voucher_invalid: Vec<SidecarProblem>,
     /// Widevine originals failing the offline key check. Independent of
     /// the other categories.
     key_problems: Vec<KeyProblem>,
@@ -959,24 +977,46 @@ async fn scan_downloads(ctx: &Ctx) -> Result<DownloadsReport> {
 /// missing key sidecars — one `stat` per record covers existence + size
 /// (AUD-102), plus one per encrypted original for its sidecar (AUD-106;
 /// `sidecar_path` is extension-based, so everything without a sidecar
-/// self-selects out). Widevine originals additionally get the offline key
+/// self-selects out). Only a `stat` that says "not found" makes a record
+/// missing; an aaxc original's `.voucher` is also read and checked for
+/// its shape. Widevine originals additionally get the offline key
 /// check, which reads the sidecar and the head of the file — nothing is
 /// written and nothing is requested.
 fn classify_downloads(entries: Vec<DownloadEntry>) -> DownloadsReport {
     let total = entries.len();
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
+    let mut unchecked = Vec::new();
     let mut sidecar_missing = Vec::new();
+    let mut voucher_invalid = Vec::new();
     let mut key_problems = Vec::new();
     for entry in entries {
-        match file_size(Path::new(&entry.file_path)) {
-            None => missing.push(entry),
-            Some(found) => {
+        match std::fs::metadata(Path::new(&entry.file_path)) {
+            // `NotADirectory`: a directory on the way is a file by now —
+            // the path names nothing, just as much as with `NotFound`.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing.push(entry)
+            }
+            // Anything else — no permission, an I/O error — does not say
+            // the file is gone.
+            Err(error) => unchecked.push(Unchecked {
+                entry,
+                error: error.kind(),
+            }),
+            Ok(meta) => {
+                let found = meta.len();
                 let file = Path::new(&entry.file_path);
-                let widevine_original = entry.kind == "audio"
-                    && entry.variant == "original"
-                    && file.extension().is_some_and(|ext| ext == "cenc");
-                if widevine_original {
+                let original_with = |extension: &str| {
+                    entry.kind == "audio"
+                        && entry.variant == "original"
+                        && file.extension().is_some_and(|ext| ext == extension)
+                };
+                if original_with("cenc") {
                     for problem in check_cenc_pair(file) {
                         let path = match problem {
                             // Reported with the sidecar-less aaxc below.
@@ -994,13 +1034,18 @@ fn classify_downloads(entries: Vec<DownloadEntry>) -> DownloadsReport {
                         });
                     }
                 }
-                if let Some(sidecar) = crate::naming::sidecar_path(Path::new(&entry.file_path))
-                    && !sidecar.exists()
-                {
-                    sidecar_missing.push(SidecarMissing {
-                        entry: entry.clone(),
-                        sidecar,
-                    });
+                if let Some(sidecar) = crate::naming::sidecar_path(file) {
+                    if !sidecar.exists() {
+                        sidecar_missing.push(SidecarProblem {
+                            entry: entry.clone(),
+                            sidecar,
+                        });
+                    } else if original_with("aaxc") && !voucher_is_usable(&sidecar) {
+                        voucher_invalid.push(SidecarProblem {
+                            entry: entry.clone(),
+                            sidecar,
+                        });
+                    }
                 }
                 if entry.file_size.is_some_and(|expected| expected != found) {
                     mismatched.push(SizeMismatch { entry, found });
@@ -1011,8 +1056,10 @@ fn classify_downloads(entries: Vec<DownloadEntry>) -> DownloadsReport {
     DownloadsReport {
         total,
         missing,
+        unchecked,
         mismatched,
         sidecar_missing,
+        voucher_invalid,
         key_problems,
     }
 }
@@ -1354,8 +1401,10 @@ async fn downloads_remove(
 async fn downloads_check(ctx: &Ctx) -> Result<()> {
     let report = scan_downloads(ctx).await?;
     if report.missing.is_empty()
+        && report.unchecked.is_empty()
         && report.mismatched.is_empty()
         && report.sidecar_missing.is_empty()
+        && report.voucher_invalid.is_empty()
         && report.key_problems.is_empty()
     {
         eprintln!(
@@ -1376,6 +1425,15 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
             .missing
             .iter()
             .map(|entry| problem_row(entry, "missing", entry.file_size, None, &entry.file_path))
+            .chain(report.unchecked.iter().map(|item| {
+                problem_row(
+                    &item.entry,
+                    "not accessible",
+                    item.entry.file_size,
+                    None,
+                    &item.entry.file_path,
+                )
+            }))
             .chain(report.mismatched.iter().map(|mismatch| {
                 problem_row(
                     &mismatch.entry,
@@ -1391,6 +1449,15 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
                 problem_row(
                     &item.entry,
                     "sidecar missing",
+                    None,
+                    None,
+                    &item.sidecar.display().to_string(),
+                )
+            }))
+            .chain(report.voucher_invalid.iter().map(|item| {
+                problem_row(
+                    &item.entry,
+                    "sidecar invalid",
                     None,
                     None,
                     &item.sidecar.display().to_string(),
@@ -1416,11 +1483,33 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
             report.total
         );
     }
+    if !report.unchecked.is_empty() {
+        let reasons: std::collections::BTreeSet<String> = report
+            .unchecked
+            .iter()
+            .map(|item| item.error.to_string())
+            .collect();
+        eprintln!(
+            "{} of {} tracked downloads could not be looked at ({}) — their records \
+             stay, `audible db downloads prune` does not touch them",
+            report.unchecked.len(),
+            report.total,
+            reasons.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
     if !report.mismatched.is_empty() {
         eprintln!(
             "{} of {} tracked downloads differ in size from their record — \
              truncated or replaced? Re-fetch with `audible download --force`",
             report.mismatched.len(),
+            report.total
+        );
+    }
+    if !report.voucher_invalid.is_empty() {
+        eprintln!(
+            "{} of {} tracked downloads have a damaged key sidecar (.voucher) — the \
+             audio cannot be decrypted with it; re-fetch with `audible download --force`",
+            report.voucher_invalid.len(),
             report.total
         );
     }
@@ -1486,8 +1575,10 @@ fn problem_row(
 
 /// `db downloads prune` — remove records whose file is missing, after a
 /// confirmation prompt (skipped with `--yes`). Size mismatches, missing
-/// key sidecars and key findings are never prunable: the file is there,
-/// just suspect — repairing is `download`'s job (AUD-102/AUD-106, #150).
+/// or damaged key sidecars and key findings are never prunable: the file
+/// is there, just suspect — repairing is `download`'s job (AUD-102/AUD-106,
+/// #150). Nor is a record whose file could not be looked at: only "not
+/// found" means missing.
 async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
     let report = scan_downloads(ctx).await?;
     if !report.mismatched.is_empty() {
@@ -1502,15 +1593,32 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
             report.sidecar_missing.len()
         );
     }
+    if !report.voucher_invalid.is_empty() {
+        eprintln!(
+            "note: {} damaged key sidecar(s) left untouched (see `audible db downloads check`)",
+            report.voucher_invalid.len()
+        );
+    }
     if !report.key_problems.is_empty() {
         eprintln!(
             "note: {} Widevine key finding(s) left untouched (see `audible db downloads check`)",
             report.key_problems.len()
         );
     }
+    if !report.unchecked.is_empty() {
+        eprintln!(
+            "note: {} record(s) left untouched — their file could not be looked at, which \
+             does not mean it is gone (see `audible db downloads check`)",
+            report.unchecked.len()
+        );
+    }
     let (total, missing) = (report.total, report.missing);
     if missing.is_empty() {
-        eprintln!("all {total} tracked downloads reference existing files; nothing to prune");
+        if report.unchecked.is_empty() {
+            eprintln!("all {total} tracked downloads reference existing files; nothing to prune");
+        } else {
+            eprintln!("no tracked download is known to be missing; nothing to prune");
+        }
         return Ok(());
     }
     download_table(ctx, &missing, "missing path");
@@ -1548,6 +1656,15 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A `.voucher` body of the shape the decrypt tools accept.
+    fn voucher() -> String {
+        format!(
+            r#"{{"key":"{}","iv":"{}"}}"#,
+            "0a".repeat(16),
+            "1b".repeat(16)
+        )
+    }
+
     fn entry(file_path: String, file_size: Option<u64>) -> DownloadEntry {
         DownloadEntry {
             asin: "B0TEST".into(),
@@ -1573,7 +1690,7 @@ mod tests {
         std::fs::write(&no_size, b"anything").unwrap();
         // Sidecars present, so this test stays about existence + size.
         for stem in ["ok", "truncated", "no_size"] {
-            std::fs::write(tmp.path().join(format!("{stem}.voucher")), b"k").unwrap();
+            std::fs::write(tmp.path().join(format!("{stem}.voucher")), voucher()).unwrap();
         }
 
         let report = classify_downloads(vec![
@@ -1595,6 +1712,96 @@ mod tests {
         );
         assert_eq!(report.mismatched[0].found, 2);
         assert!(report.sidecar_missing.is_empty());
+        assert!(report.voucher_invalid.is_empty());
+        assert!(report.unchecked.is_empty());
+    }
+
+    /// A `.voucher` that is there but cannot decrypt its aaxc is its own
+    /// finding — for audio originals only, and never a reason to prune.
+    #[test]
+    fn classify_flags_unusable_vouchers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| tmp.path().join(name);
+        for (stem, sidecar) in [
+            ("fine", voucher()),
+            ("torn", "{ torn".to_owned()),
+            (
+                "short",
+                format!(r#"{{"key":"0a0a","iv":"{}"}}"#, "1b".repeat(16)),
+            ),
+        ] {
+            std::fs::write(file(&format!("{stem}.aaxc")), b"1234").unwrap();
+            std::fs::write(file(&format!("{stem}.voucher")), sidecar).unwrap();
+        }
+        let aaxc = |stem: &str| entry(file(&format!("{stem}.aaxc")).display().to_string(), Some(4));
+
+        let report = classify_downloads(vec![
+            aaxc("fine"),
+            aaxc("torn"),
+            aaxc("short"),
+            // Not an original: its file name alone does not make it one.
+            DownloadEntry {
+                variant: "decrypted".into(),
+                ..aaxc("torn")
+            },
+        ]);
+
+        let flagged: Vec<String> = report
+            .voucher_invalid
+            .iter()
+            .map(|item| {
+                item.sidecar
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(flagged, ["torn.voucher", "short.voucher"]);
+        assert!(report.missing.is_empty());
+        assert!(report.sidecar_missing.is_empty());
+    }
+
+    /// Only "not found" makes a record missing. A file the check is not
+    /// allowed to look at may well exist: reported, never prunable.
+    #[cfg(unix)]
+    #[test]
+    fn classify_keeps_records_it_cannot_look_at() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let hidden = locked.join("book.m4b");
+        std::fs::write(&hidden, b"1234").unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        // A privileged test run sees through the permissions: nothing to
+        // observe then.
+        let enforced = std::fs::metadata(&hidden).is_err();
+        // A directory on the way that is a file by now: gone as well.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let report = classify_downloads(vec![
+            entry(hidden.display().to_string(), Some(4)),
+            entry(tmp.path().join("gone.m4b").display().to_string(), Some(4)),
+            entry(file.join("below.m4b").display().to_string(), Some(4)),
+        ]);
+        set_mode(0o755);
+
+        assert_eq!(report.missing.len(), 2);
+        assert!(report.missing[0].file_path.ends_with("gone.m4b"));
+        assert!(report.missing[1].file_path.ends_with("below.m4b"));
+        if enforced {
+            assert_eq!(report.unchecked.len(), 1);
+            assert!(report.unchecked[0].entry.file_path.ends_with("book.m4b"));
+            assert_eq!(
+                report.unchecked[0].error,
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     /// Sidecar detection (AUD-106): an encrypted original without its
@@ -1617,7 +1824,7 @@ mod tests {
         ] {
             std::fs::write(path, content).unwrap();
         }
-        std::fs::write(tmp.path().join("with_key.voucher"), b"k").unwrap();
+        std::fs::write(tmp.path().join("with_key.voucher"), voucher()).unwrap();
 
         let report = classify_downloads(vec![
             entry(with_key.display().to_string(), Some(4)),
@@ -1690,7 +1897,7 @@ mod tests {
         // An aaxc never gets the Widevine check, nor does a record that is
         // no original, whatever its file is called.
         std::fs::write(file("other.aaxc"), b"1234").unwrap();
-        std::fs::write(file("other.voucher"), b"k").unwrap();
+        std::fs::write(file("other.voucher"), voucher()).unwrap();
         entries.push(entry(file("other.aaxc").display().to_string(), Some(4)));
         entries.push(DownloadEntry {
             variant: "decrypted".into(),

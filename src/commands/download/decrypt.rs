@@ -645,6 +645,14 @@ async fn drop_audio_record(
     Ok(())
 }
 
+/// Whether the `.voucher` sidecar at `path` can decrypt its aaxc: readable,
+/// and key and iv are 16 bytes of hex each — what the tools insist on.
+/// Offline and read-only; for `db downloads check`.
+pub(crate) fn voucher_is_usable(path: &Path) -> bool {
+    let is_key = |value: &str| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    read_keyfile(path).is_some_and(|(key, iv)| is_key(&key) && is_key(&iv))
+}
+
 /// Reads the `{ "key", "iv" }` voucher sidecar. `None` if absent/unreadable.
 /// The values are sensitive and never logged.
 fn read_keyfile(path: &Path) -> Option<(String, String)> {
@@ -918,6 +926,28 @@ mod tests {
         // replaced once per occurrence, and the pass ends.
         assert_eq!(redact_secrets("bad", &["a"]), "b<redacted>d");
         assert_eq!(redact_secrets("eded", &["ed"]), "<redacted><redacted>");
+    }
+
+    /// The voucher shape `db downloads check` accepts.
+    #[test]
+    fn voucher_usability_needs_two_16_byte_hex_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Book.voucher");
+        let (key, iv) = ("0a".repeat(16), "F1".repeat(16));
+        let write = |body: String| std::fs::write(&path, body).unwrap();
+
+        assert!(!voucher_is_usable(&path), "absent");
+        write(format!(r#"{{"key":"{key}","iv":"{iv}"}}"#));
+        assert!(voucher_is_usable(&path));
+        for bad in [
+            "{ torn".to_owned(),
+            format!(r#"{{"key":"{key}"}}"#),
+            format!(r#"{{"key":"{}","iv":"{iv}"}}"#, &key[..30]),
+            format!(r#"{{"key":"{key}","iv":"{}"}}"#, "zz".repeat(16)),
+        ] {
+            write(bad.clone());
+            assert!(!voucher_is_usable(&path), "{bad}");
+        }
     }
 
     /// The staged name is a short hidden sibling that keeps the extension
