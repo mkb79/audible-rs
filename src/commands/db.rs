@@ -973,7 +973,10 @@ fn classify_downloads(entries: Vec<DownloadEntry>) -> DownloadsReport {
             None => missing.push(entry),
             Some(found) => {
                 let file = Path::new(&entry.file_path);
-                if file.extension().is_some_and(|ext| ext == "cenc") {
+                let widevine_original = entry.kind == "audio"
+                    && entry.variant == "original"
+                    && file.extension().is_some_and(|ext| ext == "cenc");
+                if widevine_original {
                     for problem in check_cenc_pair(file) {
                         let path = match problem {
                             // Reported with the sidecar-less aaxc below.
@@ -1435,8 +1438,8 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
         eprintln!(
             "{key_mismatches} of {} tracked downloads have a key sidecar (.wvkey) that \
              does not belong to the audio track — a file decrypted with it is not \
-             playable audio. The next `audible download` of the title replaces the key; \
-             add `--decrypt` to decrypt again",
+             playable audio. Downloading the title again with the same codec and quality \
+             replaces the key; add `--decrypt` to decrypt again",
             report.total
         );
     }
@@ -1444,7 +1447,7 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
     if invalid > 0 {
         eprintln!(
             "{invalid} of {} tracked downloads have a damaged key sidecar (.wvkey) — \
-             the next `audible download` of the title replaces it",
+             downloading the title again with the same codec and quality replaces it",
             report.total
         );
     }
@@ -1452,8 +1455,8 @@ async fn downloads_check(ctx: &Ctx) -> Result<()> {
     if unreadable > 0 {
         eprintln!(
             "{unreadable} of {} tracked downloads are Widevine files whose audio key id \
-             cannot be read — truncated or damaged? The next `audible download` of the \
-             title replaces the file",
+             cannot be read — truncated or damaged? Downloading the title again with the \
+             same codec and quality replaces the file",
             report.total
         );
     }
@@ -1684,10 +1687,15 @@ mod tests {
             entries.push(entry(path.display().to_string(), Some(media.len() as u64)));
         }
         std::fs::write(file("damaged.AAC_44_128.wvkey"), b"{ torn").unwrap();
-        // An aaxc never gets the Widevine check.
+        // An aaxc never gets the Widevine check, nor does a record that is
+        // no original, whatever its file is called.
         std::fs::write(file("other.aaxc"), b"1234").unwrap();
         std::fs::write(file("other.voucher"), b"k").unwrap();
         entries.push(entry(file("other.aaxc").display().to_string(), Some(4)));
+        entries.push(DownloadEntry {
+            variant: "decrypted".into(),
+            ..entry(file("mismatch.AAC_44_128.cenc").display().to_string(), None)
+        });
 
         let snapshot = |dir: &Path| {
             let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)

@@ -201,6 +201,8 @@ pub(super) async fn run_cenc(
     // Written next to `out` and renamed on success: an existing output (a
     // file decrypted earlier) is only replaced by a complete new one.
     let staged = staged_output_path(out);
+    // What a killed earlier run left behind.
+    let _ = tokio::fs::remove_file(&staged).await;
     let cmd = match tool {
         Tool::Aaxclean(path) => {
             let mut cmd = tokio::process::Command::new(path);
@@ -242,16 +244,38 @@ pub(super) async fn run_cenc(
         .with_context(|| format!("moving the decrypted file to {}", out.display()))
 }
 
+/// Marks the staged output of a decrypt in its file name.
+const STAGED_WORD: &str = "decrypting";
+
 /// The temp path a decrypt writes to before it replaces `out`: a hidden
-/// sibling that keeps the extension, which the tools derive the container
-/// format from.
+/// sibling `.<tag>.decrypting.<ext>`. The tag is derived from the output's
+/// name, so the path stays short whatever the title's length, is the same
+/// on every run (a leftover is found and replaced) and differs per output.
+/// The extension stays: the tools derive the container format from it.
 fn staged_output_path(out: &Path) -> PathBuf {
-    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
-    let name = match out.extension() {
-        Some(ext) => format!(".{stem}.decrypting.{}", ext.to_string_lossy()),
-        None => format!(".{stem}.decrypting"),
+    use sha2::Digest as _;
+    let name = out.file_name().unwrap_or_default();
+    let tag = hex::encode(&sha2::Sha256::digest(name.as_encoded_bytes())[..8]);
+    let staged = match out.extension() {
+        Some(ext) => format!(".{tag}.{STAGED_WORD}.{}", ext.to_string_lossy()),
+        None => format!(".{tag}.{STAGED_WORD}"),
     };
-    out.with_file_name(name)
+    out.with_file_name(staged)
+}
+
+/// Whether `name` is the staged output of a decrypt — one that is running,
+/// or one a killed run left behind (the next decrypt of that file replaces
+/// it).
+pub(super) fn is_staged_output(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let (Some(""), Some(tag), Some(word)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    tag.len() == 16
+        && tag.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && word == STAGED_WORD
+        // Nothing, or exactly the extension.
+        && parts.count() <= 1
 }
 
 /// Runs the decrypt step for one item (AUD-27): turns its downloaded audio
@@ -267,6 +291,9 @@ fn staged_output_path(out: &Path) -> PathBuf {
 /// may belong to a newer encode, and the run's `request_kind` is empty when
 /// the audio target was skipped. The file name is only a last-resort format
 /// fallback.
+///
+/// `choice` says which recorded original the run means when several are on
+/// disk ([`decrypt_source`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn decrypt_item(
     ctx: &Ctx,
@@ -276,6 +303,7 @@ pub(super) async fn decrypt_item(
     downloaded: Option<&Path>,
     audio_format: Option<String>,
     request_kind: &str,
+    choice: SourceChoice<'_>,
     keep_source: bool,
     force: bool,
     no_db_write: bool,
@@ -286,14 +314,15 @@ pub(super) async fn decrypt_item(
     // into the managed download_dir and the decrypt would write the m4b next
     // to it, breaking the isolation promise. (Unreachable in practice — with
     // the record skip disabled the audio is always downloaded this run.)
-    let (audio, request_kind, recorded_format) = match downloaded {
-        Some(path) => (path.to_path_buf(), request_kind.to_owned(), None),
+    let (audio, request_kind, recorded_format, recorded_size) = match downloaded {
+        Some(path) => (path.to_path_buf(), request_kind.to_owned(), None, None),
         None if no_db_write => return Ok(None),
-        None => match recorded_audio(ctx, marketplace, asin).await {
+        None => match recorded_audio(ctx, marketplace, asin, choice).await {
             Some(record) => (
                 PathBuf::from(&record.file_path),
                 record.request_kind,
                 Some(record.content_format),
+                record.file_size,
             ),
             None => return Ok(None),
         },
@@ -333,6 +362,25 @@ pub(super) async fn decrypt_item(
         Some(kind @ ("mp3" | "m4a")) => {
             eprintln!("{asin}: audio is already a playable {kind} — no decryption needed");
             Ok(None)
+        }
+        // A recorded Widevine original that this run did not download: its
+        // key sidecar is on disk, so it is decrypted locally.
+        Some("cenc") => {
+            super::widevine::decrypt_recorded(
+                ctx,
+                marketplace,
+                tool,
+                asin,
+                &audio,
+                &super::download_lock_dir(ctx),
+                &format,
+                &request_kind,
+                recorded_size,
+                keep_source,
+                force,
+                no_db_write,
+            )
+            .await
         }
         _ => Ok(None),
     }
@@ -383,7 +431,54 @@ async fn decrypt_aaxc(
         .await
         .with_context(|| format!("decrypting {}", aaxc.display()))?;
 
-    let size = std::fs::metadata(&out).ok().map(|m| m.len());
+    let source_removed = settle_decrypted(&Decrypted {
+        ctx,
+        marketplace,
+        asin,
+        source: aaxc,
+        sidecar: &voucher,
+        out: &out,
+        format,
+        request_kind,
+        keep_source,
+        no_db_write,
+    })
+    .await?;
+    Ok(Some((
+        ("decrypted".into(), out.display().to_string()),
+        source_removed,
+    )))
+}
+
+/// A finished decrypt: what was decrypted into what.
+pub(super) struct Decrypted<'a> {
+    pub(super) ctx: &'a Ctx,
+    pub(super) marketplace: &'a str,
+    pub(super) asin: &'a str,
+    /// The encrypted file and its key sidecar.
+    pub(super) source: &'a Path,
+    pub(super) sidecar: &'a Path,
+    /// The playable file.
+    pub(super) out: &'a Path,
+    pub(super) format: &'a str,
+    pub(super) request_kind: &'a str,
+    pub(super) keep_source: bool,
+    pub(super) no_db_write: bool,
+}
+
+/// Records a decrypted file and, with `--remove-source`, deletes the source
+/// with its key sidecar and drops the source's record. Returns whether the
+/// source is gone — the caller then takes it out of the run summary.
+pub(super) async fn settle_decrypted(done: &Decrypted<'_>) -> Result<bool> {
+    let Decrypted {
+        ctx,
+        marketplace,
+        asin,
+        format,
+        no_db_write,
+        ..
+    } = *done;
+    let size = std::fs::metadata(done.out).ok().map(|meta| meta.len());
     // The decrypted file is audio too — same kind, variant = decrypted.
     super::item::record_download(
         ctx,
@@ -393,27 +488,34 @@ async fn decrypt_aaxc(
         "audio",
         format,
         "decrypted",
-        request_kind,
-        &out,
+        done.request_kind,
+        done.out,
         size,
         no_db_write,
     )
     .await?;
-
-    let mut audio_superseded = false;
-    if !keep_source {
-        let _ = std::fs::remove_file(aaxc);
-        let _ = std::fs::remove_file(&voucher);
-        // Drop the now-obsolete (audio, original) record so the DB keeps no
-        // ghost path (reorganize never tries to move a deleted aaxc); the
-        // decrypted row marks the item as downloaded.
-        drop_original_record(ctx, marketplace, asin, format, no_db_write).await?;
-        audio_superseded = true;
+    if done.keep_source {
+        return Ok(false);
     }
-    Ok(Some((
-        ("decrypted".into(), out.display().to_string()),
-        audio_superseded,
-    )))
+    match tokio::fs::remove_file(done.source).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            // A source that is still there keeps its key and its record:
+            // it stays usable, and the database keeps knowing it.
+            eprintln!(
+                "{asin}: could not remove {} ({error}) — keeping it with its key",
+                done.source.display()
+            );
+            return Ok(false);
+        }
+    }
+    let _ = tokio::fs::remove_file(done.sidecar).await;
+    // Drop the now-obsolete (audio, original) record so the DB keeps no
+    // ghost path (reorganize never tries to move a deleted source); the
+    // decrypted row marks the item as downloaded.
+    drop_original_record(ctx, marketplace, asin, format, no_db_write).await?;
+    Ok(true)
 }
 
 /// Removes the `(audio, original)` record after its aaxc was deleted
@@ -548,9 +650,14 @@ pub(super) async fn decrypted_recorded(
         .any(|record| record.content_format == content_format))
 }
 
-/// The recorded `(audio, original)` download (the aaxc to decrypt) whose file
-/// still exists on disk, if any.
-async fn recorded_audio(ctx: &Ctx, marketplace: &str, asin: &str) -> Option<DownloadRecord> {
+/// The recorded `(audio, original)` download to decrypt whose file still
+/// exists on disk, if any (see [`decrypt_source`]).
+async fn recorded_audio(
+    ctx: &Ctx,
+    marketplace: &str,
+    asin: &str,
+    choice: SourceChoice<'_>,
+) -> Option<DownloadRecord> {
     let db = ctx.open_library_db().await.ok()?;
     let records = db
         .download_records_variant(
@@ -561,7 +668,51 @@ async fn recorded_audio(ctx: &Ctx, marketplace: &str, asin: &str) -> Option<Down
         )
         .await
         .ok()?;
-    first_on_disk(records)
+    decrypt_source(records, choice)
+}
+
+/// Which recorded original a run means that did not download the audio
+/// itself.
+#[derive(Clone, Copy)]
+pub(super) struct SourceChoice<'a> {
+    /// The request kinds the run's audio request can resolve to.
+    pub(super) kinds: &'a [String],
+    /// `--widevine`: only a Widevine original will do — not an aaxc of the
+    /// same title.
+    pub(super) widevine: bool,
+}
+
+/// The decrypt source among the recorded originals. The originals this
+/// run's request resolves to come first — another quality of the title may
+/// be on disk as well; among them, and failing them among the rest,
+/// [`first_on_disk`] decides. With `--widevine` it is the on-disk `.cenc`
+/// of the request and nothing else.
+///
+/// A `.cenc` that cannot be decrypted as it is — its key sidecar does not
+/// fit, or the file no longer has its recorded size — is the last choice
+/// among the request's originals: a usable download of the request (the
+/// title in the format it is delivered in by now) must not wait behind
+/// it.
+fn decrypt_source(
+    records: Vec<DownloadRecord>,
+    choice: SourceChoice<'_>,
+) -> Option<DownloadRecord> {
+    let (requested, other): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|record| choice.kinds.contains(&record.request_kind));
+    let (mut requested, broken): (Vec<_>, Vec<_>) = requested.into_iter().partition(|record| {
+        let path = Path::new(&record.file_path);
+        !(record.file_path.ends_with(".cenc")
+            && path.is_file()
+            && super::widevine::cenc_repair_reason(path, record.file_size).is_some())
+    });
+    requested.extend(broken);
+    if choice.widevine {
+        return requested.into_iter().find(|record| {
+            record.file_path.ends_with(".cenc") && Path::new(&record.file_path).exists()
+        });
+    }
+    first_on_disk(requested).or_else(|| first_on_disk(other))
 }
 
 /// The decrypt source among the recorded originals: the first on-disk
@@ -666,11 +817,46 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert!(!staged_output_path(&out).exists());
-        // The staged name keeps the extension the tools pick the format by.
-        assert_eq!(
+    }
+
+    /// The staged name is a short hidden sibling that keeps the extension
+    /// the tools pick the format by — also for a title at the name limit.
+    #[test]
+    fn staged_output_names_are_short_stable_and_recognizable() {
+        let long = format!("/dl/{}.AAC_44_128.m4b", "t".repeat(230));
+        for out in [
+            "/dl/Book.AAC_44_128.m4b",
+            "/dl/Book.AC4_48_326.mp4",
+            long.as_str(),
+        ] {
+            let out = Path::new(out);
+            let staged = staged_output_path(out);
+            assert_eq!(staged.parent(), out.parent());
+            assert_eq!(staged.extension(), out.extension());
+            let name = staged.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() <= 40, "{name}");
+            assert!(is_staged_output(name), "{name}");
+            assert_eq!(staged, staged_output_path(out), "stable across runs");
+        }
+        // An output without an extension (none exists today) is covered too.
+        let bare = staged_output_path(Path::new("/dl/Book"));
+        assert!(is_staged_output(
+            bare.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_ne!(
             staged_output_path(Path::new("/dl/Book.AAC_44_128.m4b")),
-            Path::new("/dl/.Book.AAC_44_128.decrypting.m4b")
+            staged_output_path(Path::new("/dl/Other.AAC_44_128.m4b"))
         );
+        for other in [
+            "Book.AAC_44_128.m4b",
+            ".Book.decrypting.m4b",
+            "0123456789abcdef.decrypting.m4b",
+            ".0123456789abcdef.m4b",
+            ".0123456789abcdef.decrypting.m4b.part",
+            ".0123456789ABCDEF.decrypting.m4b",
+        ] {
+            assert!(!is_staged_output(other), "{other}");
+        }
     }
 
     #[test]
@@ -750,5 +936,142 @@ mod tests {
         ])
         .expect("the mp3 record");
         assert_eq!(found.file_path, mp3.display().to_string());
+    }
+
+    /// Which recorded original a run decrypts: the one its request resolves
+    /// to before another quality's; with `--widevine` the recorded `.cenc`
+    /// of the request — not the aaxc next to it, not another codec's file,
+    /// and nothing at all when that file is gone.
+    #[test]
+    fn decrypt_source_follows_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let aaxc = dir.path().join("A1.AAX_44_128.aaxc");
+        let low = dir.path().join("A1.AAX_22_64.aaxc");
+        let aac = dir.path().join("A1.AAC_44_131.cenc");
+        let xhe = dir.path().join("A1.XHE_44_137.cenc");
+        for path in [&aaxc, &low, &aac, &xhe] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let source = |records: Vec<DownloadRecord>, kinds: &[&str], widevine| {
+            let kinds: Vec<String> = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+            let choice = SourceChoice {
+                kinds: &kinds,
+                widevine,
+            };
+            decrypt_source(records, choice).map(|record| PathBuf::from(record.file_path))
+        };
+        let all = || {
+            vec![
+                record(&low, "AAX_22_64", "adrm-normal"),
+                record(&xhe, "XHE_44_137", "widevine-xhe-high"),
+                record(&aac, "AAC_44_131", "widevine-aac-high"),
+                record(&aaxc, "AAX_44_128", "adrm-high"),
+            ]
+        };
+        let auto = ["adrm-high", "widevine-aac-high", "mpeg"];
+
+        // The request's own originals first, the aaxc among them.
+        assert_eq!(source(all(), &auto, false), Some(aaxc.clone()));
+        // Only a `.cenc` of the request: it wins over another quality's aaxc.
+        let records = vec![
+            record(&low, "AAX_22_64", "adrm-normal"),
+            record(&aac, "AAC_44_131", "widevine-aac-high"),
+        ];
+        assert_eq!(source(records, &auto, false), Some(aac.clone()));
+        // Nothing of the request on disk: the old rule over the rest.
+        let records = vec![record(&low, "AAX_22_64", "adrm-normal")];
+        assert_eq!(source(records, &auto, false), Some(low.clone()));
+
+        // `--widevine`: the `.cenc` of the requested kind …
+        let forced = ["widevine-aac-high", "mpeg"];
+        assert_eq!(source(all(), &forced, true), Some(aac.clone()));
+        // … and nothing once its file is gone (`--remove-source`).
+        std::fs::remove_file(&aac).unwrap();
+        assert_eq!(source(all(), &forced, true), None);
+
+        // Two `.cenc` of the request — the title was delivered in another
+        // format since: the one whose key fits, wherever it is listed.
+        const KID: [u8; 16] = [0xB2; 16];
+        let newer = dir.path().join("A1.AAC_44_134.cenc");
+        std::fs::write(&newer, crate::widevine::cenc::fixtures::cenc_file(KID, 8)).unwrap();
+        super::super::widevine::write_test_wvkey(&newer.with_extension("wvkey"), KID);
+        std::fs::write(&aac, b"x").unwrap();
+        let records = vec![
+            record(&aac, "AAC_44_131", "widevine-aac-high"),
+            record(&newer, "AAC_44_134", "widevine-aac-high"),
+        ];
+        assert_eq!(source(records, &forced, true), Some(newer.clone()));
+        // The same for a fitting pair whose file lost bytes since it was
+        // recorded.
+        let older = dir.path().join("A1.AAC_44_128.cenc");
+        std::fs::copy(&newer, &older).unwrap();
+        super::super::widevine::write_test_wvkey(&older.with_extension("wvkey"), KID);
+        let size = std::fs::metadata(&older).unwrap().len();
+        let sized = |path: &Path, format: &str, size| DownloadRecord {
+            file_size: Some(size),
+            ..record(path, format, "widevine-aac-high")
+        };
+        let records = vec![
+            sized(&older, "AAC_44_128", size + 1),
+            sized(&newer, "AAC_44_134", size),
+        ];
+        assert_eq!(source(records, &forced, true), Some(newer.clone()));
+        // The broken one alone is still named — its decrypt says why not.
+        let records = vec![record(&aac, "AAC_44_131", "widevine-aac-high")];
+        assert_eq!(source(records, &forced, true), Some(aac.clone()));
+    }
+
+    /// `--remove-source` after a decrypt: the source goes with its key — but
+    /// a source that cannot be removed keeps its key.
+    #[tokio::test]
+    async fn settle_removes_the_source_with_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        let source = dir.path().join("A1.AAX_44_128.aaxc");
+        let sidecar = dir.path().join("A1.AAX_44_128.voucher");
+        let out = dir.path().join("A1.AAX_44_128.m4b");
+        let settle = |keep_source| {
+            let (ctx, source, sidecar, out) = (&ctx, &source, &sidecar, &out);
+            async move {
+                settle_decrypted(&Decrypted {
+                    ctx,
+                    marketplace: "de",
+                    asin: "A1",
+                    source,
+                    sidecar,
+                    out,
+                    format: "AAX_44_128",
+                    request_kind: "adrm-high",
+                    keep_source,
+                    // No database in this test.
+                    no_db_write: true,
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let both_exist = || source.exists() && sidecar.exists();
+        std::fs::write(&out, b"playable").unwrap();
+        std::fs::write(&source, b"x").unwrap();
+        std::fs::write(&sidecar, b"x").unwrap();
+
+        // `--keep-source`: nothing is removed.
+        assert!(!settle(true).await);
+        assert!(both_exist());
+
+        // A source that cannot be removed (here: a directory in its place)
+        // keeps its key and is reported as still there.
+        std::fs::remove_file(&source).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        assert!(!settle(false).await);
+        assert!(both_exist());
+
+        // The ordinary case: source and key go.
+        std::fs::remove_dir(&source).unwrap();
+        std::fs::write(&source, b"x").unwrap();
+        assert!(settle(false).await);
+        assert!(!source.exists() && !sidecar.exists());
+        assert!(out.exists());
     }
 }
