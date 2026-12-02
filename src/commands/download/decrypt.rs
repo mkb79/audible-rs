@@ -210,15 +210,21 @@ async fn execute(
 /// `text` with every occurrence of a secret replaced, in any letter case
 /// (the secrets are hex strings; a tool may print them in the other case).
 fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    // Shorter than this is no key material but the leftover of a damaged
+    // sidecar; blanking a value like "a" would shred the whole message.
+    const MIN_SECRET_LEN: usize = 8;
     let mut redacted = text.to_owned();
-    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+    for secret in secrets
+        .iter()
+        .filter(|secret| secret.len() >= MIN_SECRET_LEN)
+    {
         let needle = secret.to_ascii_lowercase();
         // ASCII lowercasing keeps every byte offset, so a match in the
         // lowercased copy is the same range in the original.
         let lowered = redacted.to_ascii_lowercase();
         // One pass from left to right: what was put in is never searched
-        // again, so a damaged sidecar's "key" that happens to occur in the
-        // replacement cannot keep the loop going.
+        // again, so a value that happens to occur in the replacement
+        // cannot keep the loop going.
         let mut result = String::with_capacity(redacted.len());
         let mut copied = 0;
         while let Some(found) = lowered[copied..].find(&needle) {
@@ -464,9 +470,19 @@ async fn decrypt_aaxc(
     // the file that is read.
     let lock_dir = super::download_lock_dir(ctx);
     crate::downloader::cenc::with_target_lock(&lock_dir, aaxc, || async {
-        let Some((key, iv)) = read_keyfile(&voucher) else {
+        let Some((key, iv)) = usable_voucher(&voucher) else {
+            // The two states `db downloads check` tells apart, with its
+            // advice: a recorded audio is skipped unless forced. A damaged
+            // sidecar never reaches a tool — its error would only describe
+            // the tool's argument parser.
+            let state = if voucher.exists() {
+                "is damaged"
+            } else {
+                "is missing"
+            };
             eprintln!(
-                "{asin}: cannot decrypt — no key/iv sidecar at {} (re-run with --kind audio)",
+                "{asin}: cannot decrypt — the key/iv sidecar at {} {state} \
+                 (re-fetch with `audible download --force`)",
                 voucher.display()
             );
             return Ok(None);
@@ -649,8 +665,14 @@ async fn drop_audio_record(
 /// and key and iv are 16 bytes of hex each — what the tools insist on.
 /// Offline and read-only; for `db downloads check`.
 pub(crate) fn voucher_is_usable(path: &Path) -> bool {
-    let is_key = |value: &str| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
-    read_keyfile(path).is_some_and(|(key, iv)| is_key(&key) && is_key(&iv))
+    usable_voucher(path).is_some()
+}
+
+/// Key and iv of the `.voucher` sidecar at `path`, when a decrypt tool can
+/// take them: 16 bytes of hex each. `None` if absent, unreadable or damaged.
+fn usable_voucher(path: &Path) -> Option<(String, String)> {
+    let is_value = |value: &str| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    read_keyfile(path).filter(|(key, iv)| is_value(key) && is_value(iv))
 }
 
 /// Reads the `{ "key", "iv" }` voucher sidecar. `None` if absent/unreadable.
@@ -790,14 +812,76 @@ fn first_on_disk(records: Vec<DownloadRecord>) -> Option<DownloadRecord> {
     fallback
 }
 
-/// Picks a short error detail: stderr if any, else stdout; first 3 lines.
+/// Picks a short error detail: the first 3 lines of stderr that show any
+/// text ([`visible_text`]), else those of stdout.
 fn pick_error(stderr: &str, stdout: &str) -> String {
-    let source = if stderr.is_empty() { stdout } else { stderr };
-    if source.is_empty() {
+    let brief = |source: &str| -> Vec<String> {
+        source
+            .lines()
+            .map(visible_text)
+            .filter(|line| !line.is_empty())
+            .take(3)
+            .collect()
+    };
+    let mut lines = brief(stderr);
+    if lines.is_empty() {
+        lines = brief(stdout);
+    }
+    if lines.is_empty() {
         return String::new();
     }
-    let brief: Vec<&str> = source.lines().take(3).collect();
-    format!(": {}", brief.join("; "))
+    format!(": {}", lines.join("; "))
+}
+
+/// The text of `line` as its last redraw wrote it: what follows the last
+/// return to the start of the line (a carriage return, or the cursor sent
+/// to column 1), without its control sequences. A tool that redraws a
+/// progress line (aaxclean-cli) would otherwise put all its redraws into
+/// the error message — and their cursor movements into the user's terminal.
+///
+/// Not a terminal: a redraw replaces the line even where a terminal would
+/// keep the tail of a longer previous one, which is the better text for a
+/// message that follows a progress line.
+fn visible_text(line: &str) -> String {
+    let mut shown = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => shown.clear(),
+            '\t' => shown.push(' '),
+            '\u{1b}' => match chars.next() {
+                // A control sequence: parameters, intermediates and one
+                // final character.
+                Some('[') => {
+                    let mut parameters = String::new();
+                    while let Some(c) = chars.next_if(|c| ('0'..='?').contains(c)) {
+                        parameters.push(c);
+                    }
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    let last = chars.next_if(|c| ('@'..='~').contains(c));
+                    if last == Some('G') && matches!(parameters.as_str(), "" | "1") {
+                        shown.clear();
+                    }
+                }
+                // A string for the terminal (a window title, …): up to its
+                // terminator.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        let ended =
+                            c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some());
+                        if ended {
+                            break;
+                        }
+                    }
+                }
+                // Every other escape is two characters long.
+                _ => {}
+            },
+            c if c.is_control() => {}
+            c => shown.push(c),
+        }
+    }
+    shown.trim().to_owned()
 }
 
 #[cfg(test)]
@@ -918,14 +1002,89 @@ mod tests {
         }
 
         assert_eq!(
-            redact_secrets("k=AB12 ab12", &["ab12", ""]),
+            redact_secrets("k=AB12CD34 ab12cd34", &["ab12cd34", ""]),
             "k=<redacted> <redacted>"
         );
-        assert_eq!(redact_secrets("nothing here", &["ab12"]), "nothing here");
+        assert_eq!(
+            redact_secrets("nothing here", &["ab12cd34"]),
+            "nothing here"
+        );
         // A damaged sidecar's value that occurs in the replacement itself:
         // replaced once per occurrence, and the pass ends.
-        assert_eq!(redact_secrets("bad", &["a"]), "b<redacted>d");
-        assert_eq!(redact_secrets("eded", &["ed"]), "<redacted><redacted>");
+        assert_eq!(redact_secrets("xREDACTEDx", &["redacted"]), "x<redacted>x");
+        // The leftover of a damaged sidecar is no key material: blanking
+        // it would shred the message.
+        assert_eq!(
+            redact_secrets("bad audible_key", &["a", "ed"]),
+            "bad audible_key"
+        );
+    }
+
+    /// A voucher no tool can use is refused before a tool runs — what
+    /// `db downloads check` calls a damaged sidecar, not a tool's complaint
+    /// about its arguments.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_damaged_voucher_never_reaches_the_tool() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "version = 1\n\n[session]\nsocket_dir = \"{}\"\n",
+                dir.path().join("run").display()
+            ),
+        )
+        .unwrap();
+        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        // A stand-in for ffmpeg: writes its output (the last argument).
+        let tool_path = dir.path().join("tool");
+        std::fs::write(
+            &tool_path,
+            "#!/bin/sh\nfor last; do :; done\nprintf decrypted > \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = Tool::Ffmpeg(tool_path);
+        let aaxc = dir.path().join("Book.AAX_44_128.aaxc");
+        let voucher = dir.path().join("Book.AAX_44_128.voucher");
+        let out = dir.path().join("Book.AAX_44_128.m4b");
+        std::fs::write(&aaxc, b"encrypted").unwrap();
+        let decrypt = || async {
+            decrypt_aaxc(
+                &ctx,
+                "de",
+                &tool,
+                "B0EXAMPLE1",
+                &aaxc,
+                "AAX_44_128",
+                "adrm-high",
+                true,
+                false,
+                // No database in this test.
+                true,
+            )
+            .await
+            .unwrap()
+        };
+        let (key, iv) = ("0a".repeat(16), "f1".repeat(16));
+
+        // Absent, torn, and values a tool would reject.
+        assert!(decrypt().await.is_none());
+        for damaged in [
+            "{ torn".to_owned(),
+            r#"{"key":"a","iv":"ed"}"#.to_owned(),
+            format!(r#"{{"key":"{key}","iv":"{}"}}"#, "zz".repeat(16)),
+        ] {
+            std::fs::write(&voucher, damaged).unwrap();
+            assert!(decrypt().await.is_none());
+            assert!(!out.exists(), "no tool may have run");
+        }
+
+        std::fs::write(&voucher, format!(r#"{{"key":"{key}","iv":"{iv}"}}"#)).unwrap();
+        assert!(decrypt().await.is_some());
+        assert_eq!(std::fs::read(&out).unwrap(), b"decrypted");
     }
 
     /// The voucher shape `db downloads check` accepts.
@@ -996,6 +1155,34 @@ mod tests {
         assert_eq!(pick_error("", "only stdout"), ": only stdout");
         assert_eq!(pick_error("", ""), "");
         assert_eq!(pick_error("a\nb\nc\nd", ""), ": a; b; c");
+        // A redrawn progress line shows only its last state, and no
+        // control sequence reaches the message.
+        assert_eq!(
+            pick_error(
+                "",
+                "\u{1b}[GOpening\u{1b}[K\u{1b}[GProgress: 0 %\u{1b}[K\u{1b}[GProgress: 100 %\u{1b}[K\nError: bad key"
+            ),
+            ": Progress: 100 %; Error: bad key"
+        );
+        assert_eq!(pick_error("10 %\r50 %\r\n\nfailed", ""), ": 50 %; failed");
+        assert_eq!(pick_error("\u{1b}[31mred\u{1b}[0m", ""), ": red");
+        // A stream that only cleared its progress line says nothing: the
+        // other one is asked.
+        assert_eq!(
+            pick_error("\r\u{1b}[K", "Error: bad key"),
+            ": Error: bad key"
+        );
+        // Only a return to column 1 starts the line anew; a string for the
+        // terminal is no text.
+        assert_eq!(
+            visible_text("in /dl/Book\u{1b}[20G: bad"),
+            "in /dl/Book: bad"
+        );
+        assert_eq!(visible_text("10 %\u{1b}[1G50 %"), "50 %");
+        assert_eq!(
+            visible_text("\u{1b}]0;title\u{7}one\u{1b}]0;title\u{1b}\\\ttwo\u{1b}"),
+            "one two"
+        );
     }
 
     fn record(path: &Path, format: &str, request_kind: &str) -> DownloadRecord {
