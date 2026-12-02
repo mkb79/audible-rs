@@ -150,6 +150,12 @@ pub(crate) enum CencPairProblem {
 /// Checks a local CENC file against its key sidecar. An unreadable track is
 /// reported alongside a sidecar problem — they are independent findings.
 pub(crate) fn check_cenc_pair(cenc_path: &Path) -> Vec<CencPairProblem> {
+    cenc_pair_key(cenc_path).err().unwrap_or_default()
+}
+
+/// The key of a local CENC file from its sidecar, once the pair is proven
+/// to fit — else everything that is wrong with it.
+fn cenc_pair_key(cenc_path: &Path) -> Result<ContentKey, Vec<CencPairProblem>> {
     let mut problems = Vec::new();
     let track_kid = cenc::file_track_kid(cenc_path)
         .ok()
@@ -157,18 +163,27 @@ pub(crate) fn check_cenc_pair(cenc_path: &Path) -> Vec<CencPairProblem> {
     if track_kid.is_none() {
         problems.push(CencPairProblem::TrackUnreadable);
     }
-    let sidecar_path = crate::naming::sidecar_path(cenc_path);
-    match &sidecar_path {
-        Some(path) if path.exists() => match (read_wvkey(path), track_kid) {
-            (None, _) => problems.push(CencPairProblem::SidecarInvalid),
+    let key = match crate::naming::sidecar_path(cenc_path) {
+        Some(path) if path.exists() => match (read_wvkey(&path), track_kid) {
+            (None, _) => {
+                problems.push(CencPairProblem::SidecarInvalid);
+                None
+            }
             (Some(key), Some(track_kid)) if key.kid != track_kid => {
                 problems.push(CencPairProblem::KeyMismatch);
+                None
             }
-            _ => {}
+            (key, _) => key,
         },
-        _ => problems.push(CencPairProblem::SidecarMissing),
+        _ => {
+            problems.push(CencPairProblem::SidecarMissing);
+            None
+        }
+    };
+    match key {
+        Some(key) if problems.is_empty() => Ok(key),
+        _ => Err(problems),
     }
-    problems
 }
 
 /// The key id of the audio track at `content_url`, read from a bounded
@@ -381,8 +396,6 @@ struct PairDecrypt<'a> {
     wvkey: &'a Path,
     /// The key of the file's audio track.
     key: &'a ContentKey,
-    /// Extension of the decrypted file.
-    ext: &'a str,
     format: &'a str,
     request_kind: &'a str,
     keep_source: bool,
@@ -415,7 +428,7 @@ async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> 
     // Next to the encrypted file: the name the planned path gives
     // (`<base>.<format>.<ext>`), and the place of an earlier output when a
     // recorded original is worked on again.
-    let out = job.enc.with_extension(job.ext);
+    let out = job.enc.with_extension(decrypted_ext(format));
     let kid = hex::encode(job.key.kid);
     let key_hex = hex::encode(&*job.key.key);
     eprintln!(
@@ -426,35 +439,29 @@ async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> 
     super::decrypt::run_cenc(job.tool, job.enc, &kid, &key_hex, &out)
         .await
         .with_context(|| format!("decrypting {}", job.enc.display()))?;
-    let out_size = std::fs::metadata(&out).ok().map(|meta| meta.len());
-    super::item::record_download(
+    let source_removed = super::decrypt::settle_decrypted(&super::decrypt::Decrypted {
         ctx,
         marketplace,
         asin,
-        None,
-        "audio",
+        source: job.enc,
+        sidecar: job.wvkey,
+        out: &out,
         format,
-        "decrypted",
-        job.request_kind,
-        &out,
-        out_size,
+        request_kind: job.request_kind,
+        keep_source: job.keep_source,
         no_db_write,
-    )
+    })
     .await?;
-
-    // `--remove-source` drops the encrypted CENC (+ key) and its record.
-    if !job.keep_source {
-        let _ = tokio::fs::remove_file(job.enc).await;
-        let _ = tokio::fs::remove_file(job.wvkey).await;
-        super::decrypt::drop_original_record(ctx, marketplace, asin, format, no_db_write).await?;
-    }
-    Ok(Some((out, !job.keep_source)))
+    Ok(Some((out, source_removed)))
 }
 
 /// `--decrypt` for a recorded Widevine original that this run did not
 /// download: the file and its key sidecar are on disk, so it is decrypted
 /// locally — no grant, no license, no CDM. A pair that does not fit is
-/// left alone; repairing it is the download's job.
+/// left alone; repairing it is the download's job. So is a file that no
+/// longer has its recorded size: without a server to ask, that is the one
+/// sign of a file that lost its end, and decrypting it would record a
+/// shortened book as the whole one.
 ///
 /// Returns what [`super::decrypt::decrypt_item`] returns.
 #[allow(clippy::too_many_arguments)]
@@ -467,6 +474,7 @@ pub(super) async fn decrypt_recorded(
     lock_dir: &Path,
     format: &str,
     request_kind: &str,
+    recorded_size: Option<u64>,
     keep_source: bool,
     force: bool,
     no_db_write: bool,
@@ -476,17 +484,25 @@ pub(super) async fn decrypt_recorded(
     };
     with_target_lock(lock_dir, enc, || async {
         // Checked under the lock: nothing changes the pair meanwhile.
-        let key = match (check_cenc_pair(enc).is_empty(), read_wvkey(&wvkey)) {
-            (true, Some(key)) => key,
-            _ => {
-                eprintln!(
-                    "{asin}: cannot decrypt {} — its key sidecar is missing or does not \
-                     fit the audio; download the title again to repair it",
-                    enc.display()
-                );
-                return Ok(None);
-            }
+        let Ok(key) = cenc_pair_key(enc) else {
+            eprintln!(
+                "{asin}: cannot decrypt {} — its key sidecar is missing or does not \
+                 fit the audio; download the title again to repair it",
+                enc.display()
+            );
+            return Ok(None);
         };
+        let on_disk = std::fs::metadata(enc).ok().map(|meta| meta.len());
+        if let (Some(recorded), Some(on_disk)) = (recorded_size, on_disk)
+            && recorded != on_disk
+        {
+            eprintln!(
+                "{asin}: cannot decrypt {} — it has {on_disk} bytes, the download was \
+                 recorded with {recorded}; download the title again with --force",
+                enc.display()
+            );
+            return Ok(None);
+        }
         let done = decrypt_pair(&PairDecrypt {
             ctx,
             marketplace,
@@ -495,7 +511,6 @@ pub(super) async fn decrypt_recorded(
             enc,
             wvkey: &wvkey,
             key: &key,
-            ext: recorded_decrypted_ext(format),
             format,
             request_kind,
             keep_source,
@@ -681,7 +696,7 @@ pub(super) async fn download_audio_widevine(
         },
         |outcome, enc_dest, key| {
             let (format, request_kind) = (format.as_str(), request_kind.as_str());
-            let (wvkey_path, codec) = (wvkey_path.as_path(), stream.codec.as_str());
+            let wvkey_path = wvkey_path.as_path();
             let license_size = license.content_size;
             async move {
                 if matches!(outcome, DownloadOutcome::AlreadyComplete) {
@@ -724,7 +739,6 @@ pub(super) async fn download_audio_widevine(
                     enc: &enc_dest,
                     wvkey: wvkey_path,
                     key: &key,
-                    ext: decrypted_ext(codec),
                     format,
                     request_kind,
                     keep_source,
@@ -751,24 +765,16 @@ pub(super) async fn download_audio_widevine(
     Ok((written, pdf_url))
 }
 
-/// The playable-file extension for a CENC codec: AAC-family → `.m4b` (the
-/// audiobook convention); the Dolby codecs (unreachable without L1) → `.mp4`.
-fn decrypted_ext(codec: &str) -> &'static str {
-    if codec.starts_with("mp4a") {
+/// The playable-file extension for a Widevine download, from its content
+/// format: the AAC family (`AAC_…`, `XHE_…`) → `.m4b` (the audiobook
+/// convention); everything else — the Dolby codecs, unreachable without L1
+/// — → `.mp4`. Decided from the recorded format, not the MPD's codec, so a
+/// later decrypt of a recorded original writes to the same place.
+fn decrypted_ext(content_format: &str) -> &'static str {
+    if content_format.starts_with("AAC_") || content_format.starts_with("XHE_") {
         "m4b"
     } else {
         "mp4"
-    }
-}
-
-/// [`decrypted_ext`] for a recorded original, of which only the content
-/// format is known: the Dolby formats (`AC4_…`, `EC3_…`) → `.mp4`, the AAC
-/// family (`AAC_…`, `XHE_…`) → `.m4b`.
-fn recorded_decrypted_ext(content_format: &str) -> &'static str {
-    if content_format.starts_with("AC4") || content_format.starts_with("EC3") {
-        "mp4"
-    } else {
-        "m4b"
     }
 }
 
@@ -1525,8 +1531,10 @@ mod tests {
         let wvkey = dir.path().join("Book.AAC_44_128.wvkey");
         let out = dir.path().join("Book.AAC_44_128.m4b");
         let locks = dir.path().join("locks");
+        let recorded_size = std::cell::Cell::new(None);
         let decrypt = |keep_source: bool| {
             let (ctx, tool, enc, locks) = (&ctx, &tool, &enc, &locks);
+            let recorded_size = &recorded_size;
             async move {
                 decrypt_recorded(
                     ctx,
@@ -1537,6 +1545,7 @@ mod tests {
                     locks,
                     "AAC_44_128",
                     "widevine-aac-high",
+                    recorded_size.get(),
                     keep_source,
                     false,
                     // No database in this test.
@@ -1553,8 +1562,16 @@ mod tests {
         assert_eq!(decrypt(true).await, None);
         assert!(!out.exists());
 
-        // The fitting pair: decrypted next to the source, with its key.
+        // The fitting pair, but the file lost bytes since it was recorded:
+        // not decrypted either.
         write_wvkey(&wvkey, &key(KID_B, 0x0B)).unwrap();
+        let size = std::fs::metadata(&enc).unwrap().len();
+        recorded_size.set(Some(size + 1));
+        assert_eq!(decrypt(true).await, None);
+        assert!(!out.exists());
+
+        // The fitting pair: decrypted next to the source, with its key.
+        recorded_size.set(Some(size));
         let done = decrypt(true).await;
         assert_eq!(
             done,
@@ -1626,19 +1643,15 @@ mod tests {
     }
 
     #[test]
-    fn decrypted_ext_by_codec() {
-        assert_eq!(decrypted_ext("mp4a.40.2"), "m4b"); // AAC-LC
-        assert_eq!(decrypted_ext("mp4a.40.42"), "m4b"); // xHE-AAC
-        assert_eq!(decrypted_ext("ec+3"), "mp4"); // E-AC-3 JOC
-        assert_eq!(decrypted_ext("ac-4"), "mp4"); // AC-4
-        // A recorded original: the same answer from its content format.
+    fn decrypted_ext_by_content_format() {
         for (format, ext) in [
-            ("AAC_44_128", "m4b"),
-            ("XHE_44_137", "m4b"),
-            ("EC3_48_768", "mp4"),
-            ("AC4_48_326", "mp4"),
+            ("AAC_44_128", "m4b"), // AAC-LC
+            ("XHE_44_137", "m4b"), // xHE-AAC
+            ("EC3_48_768", "mp4"), // E-AC-3 JOC
+            ("AC4_48_326", "mp4"), // AC-4
+            ("AUD_44_128", "mp4"), // a codec the MPD did not name
         ] {
-            assert_eq!(recorded_decrypted_ext(format), ext, "{format}");
+            assert_eq!(decrypted_ext(format), ext, "{format}");
         }
     }
 

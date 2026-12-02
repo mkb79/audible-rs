@@ -357,9 +357,10 @@ pub(super) async fn download_one(
             aaxc_path.as_deref(),
             audio_format,
             &audio_request_kind,
-            // `--widevine`: the recorded `.cenc` is the source, not an aaxc
-            // of the same title.
-            widevine_audio.then_some(audio_candidates.as_slice()),
+            decrypt::SourceChoice {
+                kinds: &audio_candidates,
+                widevine: plan.widevine,
+            },
             plan.keep_source,
             plan.force,
             plan.no_db_write,
@@ -431,16 +432,21 @@ async fn skip_already_downloaded(
             // against its key sidecar before it is skipped — locally, with
             // no license request. A pair that does not fit goes through the
             // Widevine path, which repairs the key or replaces the file.
-            let originals = db
-                .download_records_variant(
-                    asin.to_owned(),
-                    marketplace.to_owned(),
-                    "audio".to_owned(),
-                    "original".to_owned(),
-                )
-                .await
-                .context("could not consult the download records (skip check)")?;
-            if let Some((problem, record)) = recorded_cenc_problem(&originals, audio_request_kinds)
+            let mut audio_records = Vec::new();
+            for variant in ["original", "decrypted"] {
+                audio_records.extend(
+                    db.download_records_variant(
+                        asin.to_owned(),
+                        marketplace.to_owned(),
+                        "audio".to_owned(),
+                        variant.to_owned(),
+                    )
+                    .await
+                    .context("could not consult the download records (skip check)")?,
+                );
+            }
+            if let Some((problem, record)) =
+                recorded_cenc_problem(&audio_records, audio_request_kinds)
             {
                 eprintln!(
                     "{asin}: the recorded Widevine download needs repair ({}) — \
@@ -479,23 +485,41 @@ async fn skip_already_downloaded(
 /// record it concerns. `None` when every such pair is intact — or when the
 /// source was removed on purpose (`--remove-source`): then the record alone
 /// decides, as before.
+///
+/// `None` as well when the request is satisfied by a recorded download in
+/// another format: the title is delivered differently by now, or was
+/// fetched in two forms. A grant would not fit the broken pair then, and
+/// asking for one on every run repairs nothing — `db downloads check`
+/// keeps listing it.
+///
+/// `audio_records`: the title's audio records of both variants.
 fn recorded_cenc_problem<'a>(
-    originals: &'a [crate::db::DownloadRecord],
+    audio_records: &'a [crate::db::DownloadRecord],
     audio_request_kinds: &[String],
 ) -> Option<(CencPairProblem, &'a crate::db::DownloadRecord)> {
-    originals
-        .iter()
-        .filter(|record| audio_request_kinds.contains(&record.request_kind))
-        .filter(|record| {
-            let path = Path::new(&record.file_path);
-            path.extension().is_some_and(|ext| ext == "cenc") && path.is_file()
-        })
-        .find_map(|record| {
-            super::widevine::check_cenc_pair(Path::new(&record.file_path))
-                .into_iter()
-                .next()
-                .map(|problem| (problem, record))
-        })
+    let cenc_on_disk = |record: &crate::db::DownloadRecord| {
+        let path = Path::new(&record.file_path);
+        record.variant == "original"
+            && path.extension().is_some_and(|ext| ext == "cenc")
+            && path.is_file()
+    };
+    let first_problem = |record: &crate::db::DownloadRecord| {
+        super::widevine::check_cenc_pair(Path::new(&record.file_path))
+            .into_iter()
+            .next()
+    };
+    let requested = || {
+        audio_records
+            .iter()
+            .filter(|record| audio_request_kinds.contains(&record.request_kind))
+    };
+    let (problem, broken) = requested()
+        .filter(|record| cenc_on_disk(record))
+        .find_map(|record| first_problem(record).map(|problem| (problem, record)))?;
+    let satisfied_otherwise = requested()
+        .filter(|record| record.content_format != broken.content_format)
+        .any(|record| !cenc_on_disk(record) || first_problem(record).is_none());
+    (!satisfied_otherwise).then_some((problem, broken))
 }
 
 /// Whether a specific artifact variant (`kind` + `content_format`) is
@@ -593,17 +617,22 @@ mod tests {
         const KID_B: [u8; 16] = [0xB2; 16];
         let tmp = tempfile::tempdir().unwrap();
         let at = |name: &str| tmp.path().join(name).display().to_string();
-        let record = |name: &str, request_kind: &str| crate::db::DownloadRecord {
-            asin: "B0EXAMPLE1".into(),
-            kind: "audio".into(),
-            acr: None,
-            content_format: "AAC_44_128".into(),
-            variant: "original".into(),
-            request_kind: request_kind.into(),
-            version: None,
-            sku: None,
-            file_path: at(name),
-            file_size: None,
+        let record_as = |name: &str, request_kind: &str, format: &str, variant: &str| {
+            crate::db::DownloadRecord {
+                asin: "B0EXAMPLE1".into(),
+                kind: "audio".into(),
+                acr: None,
+                content_format: format.into(),
+                variant: variant.into(),
+                request_kind: request_kind.into(),
+                version: None,
+                sku: None,
+                file_path: at(name),
+                file_size: None,
+            }
+        };
+        let record = |name: &str, request_kind: &str| {
+            record_as(name, request_kind, "AAC_44_128", "original")
         };
         let write_pair = |stem: &str, sidecar_kid: Option<[u8; 16]>| {
             std::fs::write(tmp.path().join(format!("{stem}.cenc")), cenc_file(KID_B, 8)).unwrap();
@@ -619,8 +648,8 @@ mod tests {
         write_pair("keyless", None);
         std::fs::write(tmp.path().join("book.aaxc"), b"1234").unwrap();
         let kinds = vec!["widevine-aac-high".to_owned(), "mpeg".to_owned()];
-        let problem = |originals: &[crate::db::DownloadRecord]| {
-            recorded_cenc_problem(originals, &kinds)
+        let problem = |records: &[crate::db::DownloadRecord]| {
+            recorded_cenc_problem(records, &kinds)
                 .map(|(problem, record)| (problem, record.file_path.clone()))
         };
 
@@ -649,6 +678,42 @@ mod tests {
             problem(&[record("mismatch.cenc", "widevine-xhe-high")]),
             None
         );
+
+        // A download in another format satisfies the request: a grant
+        // would not fit the broken pair any more, so it is left alone —
+        // whether the other one is an intact original, a decrypted file
+        // whose source was removed, or a plain MP3.
+        let broken = || record("mismatch.cenc", "widevine-aac-high");
+        let found = Some((CencPairProblem::KeyMismatch, at("mismatch.cenc")));
+        for (name, kind, format, variant) in [
+            ("intact.cenc", "widevine-aac-high", "AAC_44_134", "original"),
+            ("gone.m4b", "widevine-aac-high", "AAC_44_134", "decrypted"),
+            ("book.mp3", "mpeg", "MPEG", "original"),
+        ] {
+            let other = record_as(name, kind, format, variant);
+            assert_eq!(problem(&[broken(), other]), None, "{name}");
+        }
+        // Not by its own decrypted file (the wrong key produced it), not
+        // by another broken pair, and not by a download the request does
+        // not resolve to.
+        for (name, kind, format, variant) in [
+            (
+                "mismatch.m4b",
+                "widevine-aac-high",
+                "AAC_44_128",
+                "decrypted",
+            ),
+            (
+                "keyless.cenc",
+                "widevine-aac-high",
+                "AAC_44_134",
+                "original",
+            ),
+            ("book.aaxc", "adrm-normal", "AAX_22_64", "original"),
+        ] {
+            let other = record_as(name, kind, format, variant);
+            assert_eq!(problem(&[broken(), other]), found, "{name}");
+        }
     }
 
     #[test]

@@ -292,10 +292,8 @@ pub(super) fn is_staged_output(name: &str) -> bool {
 /// the audio target was skipped. The file name is only a last-resort format
 /// fallback.
 ///
-/// `widevine_kinds` is set when the run asks for the Widevine form of the
-/// title (`--widevine`) but did not download it — it is recorded already:
-/// the source is then the recorded `.cenc` of one of these request kinds,
-/// not an aaxc of the same title.
+/// `choice` says which recorded original the run means when several are on
+/// disk ([`decrypt_source`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn decrypt_item(
     ctx: &Ctx,
@@ -305,7 +303,7 @@ pub(super) async fn decrypt_item(
     downloaded: Option<&Path>,
     audio_format: Option<String>,
     request_kind: &str,
-    widevine_kinds: Option<&[String]>,
+    choice: SourceChoice<'_>,
     keep_source: bool,
     force: bool,
     no_db_write: bool,
@@ -316,14 +314,15 @@ pub(super) async fn decrypt_item(
     // into the managed download_dir and the decrypt would write the m4b next
     // to it, breaking the isolation promise. (Unreachable in practice — with
     // the record skip disabled the audio is always downloaded this run.)
-    let (audio, request_kind, recorded_format) = match downloaded {
-        Some(path) => (path.to_path_buf(), request_kind.to_owned(), None),
+    let (audio, request_kind, recorded_format, recorded_size) = match downloaded {
+        Some(path) => (path.to_path_buf(), request_kind.to_owned(), None, None),
         None if no_db_write => return Ok(None),
-        None => match recorded_audio(ctx, marketplace, asin, widevine_kinds).await {
+        None => match recorded_audio(ctx, marketplace, asin, choice).await {
             Some(record) => (
                 PathBuf::from(&record.file_path),
                 record.request_kind,
                 Some(record.content_format),
+                record.file_size,
             ),
             None => return Ok(None),
         },
@@ -376,6 +375,7 @@ pub(super) async fn decrypt_item(
                 &super::download_lock_dir(ctx),
                 &format,
                 &request_kind,
+                recorded_size,
                 keep_source,
                 force,
                 no_db_write,
@@ -431,7 +431,54 @@ async fn decrypt_aaxc(
         .await
         .with_context(|| format!("decrypting {}", aaxc.display()))?;
 
-    let size = std::fs::metadata(&out).ok().map(|m| m.len());
+    let source_removed = settle_decrypted(&Decrypted {
+        ctx,
+        marketplace,
+        asin,
+        source: aaxc,
+        sidecar: &voucher,
+        out: &out,
+        format,
+        request_kind,
+        keep_source,
+        no_db_write,
+    })
+    .await?;
+    Ok(Some((
+        ("decrypted".into(), out.display().to_string()),
+        source_removed,
+    )))
+}
+
+/// A finished decrypt: what was decrypted into what.
+pub(super) struct Decrypted<'a> {
+    pub(super) ctx: &'a Ctx,
+    pub(super) marketplace: &'a str,
+    pub(super) asin: &'a str,
+    /// The encrypted file and its key sidecar.
+    pub(super) source: &'a Path,
+    pub(super) sidecar: &'a Path,
+    /// The playable file.
+    pub(super) out: &'a Path,
+    pub(super) format: &'a str,
+    pub(super) request_kind: &'a str,
+    pub(super) keep_source: bool,
+    pub(super) no_db_write: bool,
+}
+
+/// Records a decrypted file and, with `--remove-source`, deletes the source
+/// with its key sidecar and drops the source's record. Returns whether the
+/// source is gone — the caller then takes it out of the run summary.
+pub(super) async fn settle_decrypted(done: &Decrypted<'_>) -> Result<bool> {
+    let Decrypted {
+        ctx,
+        marketplace,
+        asin,
+        format,
+        no_db_write,
+        ..
+    } = *done;
+    let size = std::fs::metadata(done.out).ok().map(|meta| meta.len());
     // The decrypted file is audio too — same kind, variant = decrypted.
     super::item::record_download(
         ctx,
@@ -441,27 +488,34 @@ async fn decrypt_aaxc(
         "audio",
         format,
         "decrypted",
-        request_kind,
-        &out,
+        done.request_kind,
+        done.out,
         size,
         no_db_write,
     )
     .await?;
-
-    let mut audio_superseded = false;
-    if !keep_source {
-        let _ = std::fs::remove_file(aaxc);
-        let _ = std::fs::remove_file(&voucher);
-        // Drop the now-obsolete (audio, original) record so the DB keeps no
-        // ghost path (reorganize never tries to move a deleted aaxc); the
-        // decrypted row marks the item as downloaded.
-        drop_original_record(ctx, marketplace, asin, format, no_db_write).await?;
-        audio_superseded = true;
+    if done.keep_source {
+        return Ok(false);
     }
-    Ok(Some((
-        ("decrypted".into(), out.display().to_string()),
-        audio_superseded,
-    )))
+    match tokio::fs::remove_file(done.source).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            // A source that is still there keeps its key and its record:
+            // it stays usable, and the database keeps knowing it.
+            eprintln!(
+                "{asin}: could not remove {} ({error}) — keeping it with its key",
+                done.source.display()
+            );
+            return Ok(false);
+        }
+    }
+    let _ = tokio::fs::remove_file(done.sidecar).await;
+    // Drop the now-obsolete (audio, original) record so the DB keeps no
+    // ghost path (reorganize never tries to move a deleted source); the
+    // decrypted row marks the item as downloaded.
+    drop_original_record(ctx, marketplace, asin, format, no_db_write).await?;
+    Ok(true)
 }
 
 /// Removes the `(audio, original)` record after its aaxc was deleted
@@ -602,7 +656,7 @@ async fn recorded_audio(
     ctx: &Ctx,
     marketplace: &str,
     asin: &str,
-    widevine_kinds: Option<&[String]>,
+    choice: SourceChoice<'_>,
 ) -> Option<DownloadRecord> {
     let db = ctx.open_library_db().await.ok()?;
     let records = db
@@ -614,25 +668,38 @@ async fn recorded_audio(
         )
         .await
         .ok()?;
-    decrypt_source(records, widevine_kinds)
+    decrypt_source(records, choice)
 }
 
-/// The decrypt source among the recorded originals. A run that asks for
-/// the Widevine form of the title takes the on-disk `.cenc` of one of its
-/// request kinds and nothing else; every other run follows
-/// [`first_on_disk`].
+/// Which recorded original a run means that did not download the audio
+/// itself.
+#[derive(Clone, Copy)]
+pub(super) struct SourceChoice<'a> {
+    /// The request kinds the run's audio request can resolve to.
+    pub(super) kinds: &'a [String],
+    /// `--widevine`: only a Widevine original will do — not an aaxc of the
+    /// same title.
+    pub(super) widevine: bool,
+}
+
+/// The decrypt source among the recorded originals. The originals this
+/// run's request resolves to come first — another quality of the title may
+/// be on disk as well; among them, and failing them among the rest,
+/// [`first_on_disk`] decides. With `--widevine` it is the on-disk `.cenc`
+/// of the request and nothing else.
 fn decrypt_source(
     records: Vec<DownloadRecord>,
-    widevine_kinds: Option<&[String]>,
+    choice: SourceChoice<'_>,
 ) -> Option<DownloadRecord> {
-    let Some(kinds) = widevine_kinds else {
-        return first_on_disk(records);
-    };
-    records.into_iter().find(|record| {
-        record.file_path.ends_with(".cenc")
-            && kinds.contains(&record.request_kind)
-            && Path::new(&record.file_path).exists()
-    })
+    let (requested, other): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|record| choice.kinds.contains(&record.request_kind));
+    if choice.widevine {
+        return requested.into_iter().find(|record| {
+            record.file_path.ends_with(".cenc") && Path::new(&record.file_path).exists()
+        });
+    }
+    first_on_disk(requested).or_else(|| first_on_disk(other))
 }
 
 /// The decrypt source among the recorded originals: the first on-disk
@@ -858,35 +925,109 @@ mod tests {
         assert_eq!(found.file_path, mp3.display().to_string());
     }
 
-    /// A run that asks for the Widevine form decrypts the recorded `.cenc`
-    /// of its request kinds — not the aaxc next to it, not another codec's
-    /// file, and nothing at all when that file is gone.
+    /// Which recorded original a run decrypts: the one its request resolves
+    /// to before another quality's; with `--widevine` the recorded `.cenc`
+    /// of the request — not the aaxc next to it, not another codec's file,
+    /// and nothing at all when that file is gone.
     #[test]
-    fn decrypt_source_follows_a_forced_widevine_request() {
+    fn decrypt_source_follows_the_request() {
         let dir = tempfile::tempdir().unwrap();
         let aaxc = dir.path().join("A1.AAX_44_128.aaxc");
+        let low = dir.path().join("A1.AAX_22_64.aaxc");
         let aac = dir.path().join("A1.AAC_44_131.cenc");
         let xhe = dir.path().join("A1.XHE_44_137.cenc");
-        for path in [&aaxc, &aac, &xhe] {
+        for path in [&aaxc, &low, &aac, &xhe] {
             std::fs::write(path, b"x").unwrap();
         }
-        let records = || {
+        let source = |records: Vec<DownloadRecord>, kinds: &[&str], widevine| {
+            let kinds: Vec<String> = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+            let choice = SourceChoice {
+                kinds: &kinds,
+                widevine,
+            };
+            decrypt_source(records, choice).map(|record| PathBuf::from(record.file_path))
+        };
+        let all = || {
             vec![
-                record(&aaxc, "AAX_44_128", "adrm-high"),
+                record(&low, "AAX_22_64", "adrm-normal"),
                 record(&xhe, "XHE_44_137", "widevine-xhe-high"),
                 record(&aac, "AAC_44_131", "widevine-aac-high"),
+                record(&aaxc, "AAX_44_128", "adrm-high"),
             ]
         };
-        let aac_kinds = vec!["widevine-aac-high".to_owned()];
+        let auto = ["adrm-high", "widevine-aac-high", "mpeg"];
 
-        // Not forced: the old rule, the aaxc wins.
-        let found = decrypt_source(records(), None).unwrap();
-        assert_eq!(found.file_path, aaxc.display().to_string());
-        // Forced: the `.cenc` of the requested kind.
-        let found = decrypt_source(records(), Some(&aac_kinds)).unwrap();
-        assert_eq!(found.file_path, aac.display().to_string());
-        // Its file is gone (`--remove-source`): nothing to decrypt.
+        // The request's own originals first, the aaxc among them.
+        assert_eq!(source(all(), &auto, false), Some(aaxc.clone()));
+        // Only a `.cenc` of the request: it wins over another quality's aaxc.
+        let records = vec![
+            record(&low, "AAX_22_64", "adrm-normal"),
+            record(&aac, "AAC_44_131", "widevine-aac-high"),
+        ];
+        assert_eq!(source(records, &auto, false), Some(aac.clone()));
+        // Nothing of the request on disk: the old rule over the rest.
+        let records = vec![record(&low, "AAX_22_64", "adrm-normal")];
+        assert_eq!(source(records, &auto, false), Some(low.clone()));
+
+        // `--widevine`: the `.cenc` of the requested kind …
+        let forced = ["widevine-aac-high", "mpeg"];
+        assert_eq!(source(all(), &forced, true), Some(aac.clone()));
+        // … and nothing once its file is gone (`--remove-source`).
         std::fs::remove_file(&aac).unwrap();
-        assert!(decrypt_source(records(), Some(&aac_kinds)).is_none());
+        assert_eq!(source(all(), &forced, true), None);
+    }
+
+    /// `--remove-source` after a decrypt: the source goes with its key — but
+    /// a source that cannot be removed keeps its key.
+    #[tokio::test]
+    async fn settle_removes_the_source_with_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        let source = dir.path().join("A1.AAX_44_128.aaxc");
+        let sidecar = dir.path().join("A1.AAX_44_128.voucher");
+        let out = dir.path().join("A1.AAX_44_128.m4b");
+        let settle = |keep_source| {
+            let (ctx, source, sidecar, out) = (&ctx, &source, &sidecar, &out);
+            async move {
+                settle_decrypted(&Decrypted {
+                    ctx,
+                    marketplace: "de",
+                    asin: "A1",
+                    source,
+                    sidecar,
+                    out,
+                    format: "AAX_44_128",
+                    request_kind: "adrm-high",
+                    keep_source,
+                    // No database in this test.
+                    no_db_write: true,
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let both_exist = || source.exists() && sidecar.exists();
+        std::fs::write(&out, b"playable").unwrap();
+        std::fs::write(&source, b"x").unwrap();
+        std::fs::write(&sidecar, b"x").unwrap();
+
+        // `--keep-source`: nothing is removed.
+        assert!(!settle(true).await);
+        assert!(both_exist());
+
+        // A source that cannot be removed (here: a directory in its place)
+        // keeps its key and is reported as still there.
+        std::fs::remove_file(&source).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        assert!(!settle(false).await);
+        assert!(both_exist());
+
+        // The ordinary case: source and key go.
+        std::fs::remove_dir(&source).unwrap();
+        std::fs::write(&source, b"x").unwrap();
+        assert!(settle(false).await);
+        assert!(!source.exists() && !sidecar.exists());
+        assert!(out.exists());
     }
 }
