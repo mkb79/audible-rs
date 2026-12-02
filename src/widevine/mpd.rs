@@ -24,6 +24,10 @@ pub struct WidevineStream {
     pub content_format: String,
     /// Raw `@codecs` (e.g. `mp4a.40.42`, `ac-4.02.02.00`).
     pub codec: String,
+    /// The key id the audio is encrypted with (`cenc:default_KID` of the
+    /// Representation, else of its AdaptationSet). `None` when the MPD does
+    /// not state one — the track's own `tenc` box then decides.
+    pub default_kid: Option<[u8; 16]>,
 }
 
 // The content URL is signed (its token is a path segment) — `Debug` must
@@ -57,6 +61,9 @@ pub enum MpdError {
     /// No BaseURL to resolve the content file.
     #[error("no BaseURL in the MPD")]
     NoBaseUrl,
+    /// A `cenc:default_KID` is not a 16-byte id, or two of them disagree.
+    #[error("the MPD states no single valid key id for the audio")]
+    AmbiguousKeyId,
 }
 
 /// Parses a Widevine MPD (fetched from `mpd_url`, used to resolve the BaseURL).
@@ -106,12 +113,50 @@ pub fn parse(mpd_xml: &str, mpd_url: &str) -> Result<WidevineStream, MpdError> {
         .map(|u| u.to_string())
         .map_err(|_| MpdError::NoBaseUrl)?;
 
+    // The key id: stated on the Representation, else inherited from its
+    // AdaptationSet (DASH inheritance). The PSSH can list more key ids than
+    // the audio uses, so it is not a source for this.
+    let default_kid = match protection_kid(rep)? {
+        Some(kid) => Some(kid),
+        None => match rep.parent_element() {
+            Some(parent) => protection_kid(parent)?,
+            None => None,
+        },
+    };
+
     Ok(WidevineStream {
         pssh_init_data,
         content_url,
         content_format: content_format(&codec, sample_rate, bandwidth),
         codec,
+        default_kid,
     })
+}
+
+/// The `default_KID` stated by the `ContentProtection` children of `node`.
+/// `None` when none carries one; an error when a value is not a 16-byte id
+/// or two values disagree.
+fn protection_kid(node: roxmltree::Node) -> Result<Option<[u8; 16]>, MpdError> {
+    let mut found = None;
+    let values = node
+        .children()
+        .filter(|child| child.tag_name().name() == "ContentProtection")
+        .flat_map(|child| child.attributes())
+        .filter(|attribute| attribute.name() == "default_KID");
+    for attribute in values {
+        let kid = parse_kid(attribute.value()).ok_or(MpdError::AmbiguousKeyId)?;
+        match found {
+            Some(previous) if previous != kid => return Err(MpdError::AmbiguousKeyId),
+            _ => found = Some(kid),
+        }
+    }
+    Ok(found)
+}
+
+/// Parses a key id in UUID notation (`8-4-4-4-12` hex, dashes optional).
+fn parse_kid(value: &str) -> Option<[u8; 16]> {
+    let hex_digits: String = value.trim().chars().filter(|c| *c != '-').collect();
+    hex::decode(hex_digits).ok()?.try_into().ok()
 }
 
 /// Builds a stable, quality-distinct content format from the codec, sample
@@ -182,6 +227,71 @@ mod tests {
         let printed = format!("{s:?}");
         assert!(!printed.contains("cdn.example"), "{printed}");
         assert!(printed.contains("XHE_44_137"), "{printed}");
+        assert_eq!(s.default_kid, None);
+    }
+
+    /// An MPD whose AdaptationSet and Representation carry the given
+    /// `ContentProtection` snippets.
+    fn mpd_with_protection(set_level: &str, rep_level: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="static">
+  <Period><AdaptationSet contentType="audio">
+    {set_level}
+    <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed">
+      <cenc:pssh>{}</cenc:pssh>
+    </ContentProtection>
+    <Representation id="0" codecs="mp4a.40.2" audioSamplingRate="44100" bandwidth="131072">
+      {rep_level}
+      <BaseURL>book.mp4</BaseURL>
+    </Representation>
+  </AdaptationSet></Period>
+</MPD>"#,
+            pssh_box(&[0x08, 0x01])
+        )
+    }
+
+    fn protection(kid: &str) -> String {
+        format!(
+            r#"<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{kid}"/>"#
+        )
+    }
+
+    const KID_A: &str = "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1";
+    const KID_B: &str = "B2B2B2B2-B2B2-B2B2-B2B2-B2B2B2B2B2B2";
+
+    #[test]
+    fn default_kid_from_adaptation_set_or_representation() {
+        let url = "https://cdn.example/manifest.mpd";
+        let s = parse(&mpd_with_protection(&protection(KID_A), ""), url).unwrap();
+        assert_eq!(s.default_kid, Some([0xA1; 16]));
+        // The Representation's own statement wins over the inherited one.
+        let s = parse(
+            &mpd_with_protection(&protection(KID_A), &protection(KID_B)),
+            url,
+        )
+        .unwrap();
+        assert_eq!(s.default_kid, Some([0xB2; 16]));
+        // Twice the same id on one level is one id.
+        let twice = format!("{}{}", protection(KID_A), protection(KID_A));
+        let s = parse(&mpd_with_protection(&twice, ""), url).unwrap();
+        assert_eq!(s.default_kid, Some([0xA1; 16]));
+    }
+
+    #[test]
+    fn contradictory_or_malformed_default_kid_is_an_error() {
+        let url = "https://cdn.example/manifest.mpd";
+        let both = format!("{}{}", protection(KID_A), protection(KID_B));
+        assert!(matches!(
+            parse(&mpd_with_protection(&both, ""), url),
+            Err(MpdError::AmbiguousKeyId)
+        ));
+        for bad in ["", "a1a1", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"] {
+            assert!(matches!(
+                parse(&mpd_with_protection(&protection(bad), ""), url),
+                Err(MpdError::AmbiguousKeyId)
+            ));
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! MPD / download / decrypt wiring lives in `downloader` and
 //! `commands/download`. All heavy crypto (RSA, AES) runs via `spawn_blocking`.
 
+pub mod cenc;
 pub mod client;
 pub mod device;
 pub mod mpd;

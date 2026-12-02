@@ -31,8 +31,9 @@ pub(super) fn orphans_command() -> clap::Command {
              references (leftovers of `db reset`, aborted runs, manual edits). The records \
              of ALL account databases in the configured db dir(s) count as references, so a \
              download dir shared across accounts never misclassifies the other account's \
-             files. `.part` resume files and their `.part.ver` version markers are \
-             in-progress artifacts — listed separately, never deleted. A `.voucher`/`.wvkey` \
+             files. `.part` resume files, their `.part.ver` version markers and the temp \
+             files of a key-sidecar write are in-progress artifacts — listed separately, \
+             never deleted. A `.voucher`/`.wvkey` \
              key sidecar belongs to its audio record and is only an orphan when that record \
              is gone.",
         )
@@ -45,12 +46,21 @@ pub(super) fn orphans_command() -> clap::Command {
         .arg(crate::commands::yes_arg())
 }
 
+/// Whether `name` belongs to a download that is (or was) in flight: resume
+/// data, or the temp file of an atomic `.wvkey` key-sidecar write. Such
+/// files are reported, never offered for deletion — removing one under a
+/// running download would break it.
+fn is_in_progress_artifact(name: &str) -> bool {
+    crate::downloader::is_resume_artifact(name)
+        || crate::fsutil::tmp_name_target(name).is_some_and(|target| target.ends_with(".wvkey"))
+}
+
 /// Result of one download-dir walk.
 struct Scan {
     /// Unreferenced files: `(path, on-disk size)`, sorted by path.
     orphans: Vec<(PathBuf, Option<u64>)>,
-    /// Resume data of in-progress downloads — `.part` partials and their
-    /// `.part.ver` version markers (reported, never deleted).
+    /// Data of in-progress downloads — `.part` partials, their `.part.ver`
+    /// version markers and key-sidecar temp files (reported, never deleted).
     resume: Vec<PathBuf>,
     /// All regular files seen under the download dir.
     total: usize,
@@ -340,7 +350,7 @@ fn scan_download_dir(
             if is_account_db_artifact(&name) {
                 continue;
             }
-            if crate::downloader::is_resume_artifact(&name) {
+            if is_in_progress_artifact(&name) {
                 scan.resume.push(path);
                 continue;
             }
@@ -432,6 +442,11 @@ mod tests {
             &dl_dir.join("Stray.ver"),              // bare .ver is no resume marker → orphan
             &dl_dir.join("Resume.aaxc.part"),       // in progress, never cleaned
             &dl_dir.join("Resume.aaxc.part.ver"),   // its version marker, never cleaned
+            // The temp file of an atomic key-sidecar write: in progress.
+            &dl_dir.join(".Resume.AAC_44_131.wvkey.tmp.4711.0a1b2c3d"),
+            // Same shape for another target, or not the writer's shape → orphans.
+            &dl_dir.join(".Stray.txt.tmp.4711.0a1b2c3d"),
+            &dl_dir.join("Stray.wvkey.tmp.4711.0a1b2c3d"),
         ] {
             std::fs::write(path, b"x").unwrap();
         }
@@ -478,15 +493,28 @@ mod tests {
             .collect();
         assert_eq!(
             orphans,
-            ["Stray.AAC_44_131.wvkey", "Stray.m4b", "Stray.ver"]
+            [
+                ".Stray.txt.tmp.4711.0a1b2c3d",
+                "Stray.AAC_44_131.wvkey",
+                "Stray.m4b",
+                "Stray.ver",
+                "Stray.wvkey.tmp.4711.0a1b2c3d",
+            ]
         );
         let resume: Vec<String> = scan
             .resume
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(resume, ["Resume.aaxc.part", "Resume.aaxc.part.ver"]);
-        assert_eq!(scan.total, 8);
+        assert_eq!(
+            resume,
+            [
+                ".Resume.AAC_44_131.wvkey.tmp.4711.0a1b2c3d",
+                "Resume.aaxc.part",
+                "Resume.aaxc.part.ver",
+            ]
+        );
+        assert_eq!(scan.total, 11);
     }
 
     /// An unreadable account database aborts the scan instead of reporting
