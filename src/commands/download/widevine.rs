@@ -13,6 +13,8 @@ use indicatif::MultiProgress;
 use super::decrypt::Tool;
 use crate::api::client::Client;
 use crate::config::ctx::Ctx;
+use crate::downloader::cenc::{CencTransfer, ContentIdentity, stage, with_target_lock};
+use crate::downloader::expiry::Expiry;
 use crate::downloader::{
     DownloadOutcome, Quality, WidevineGrant, download_cenc_to_file, request_drmlicense,
     request_widevine_license,
@@ -121,15 +123,11 @@ pub(super) fn write_wvkey(path: &Path, key: &ContentKey) -> Result<()> {
 /// The key id of the audio track at `content_url`, read from a bounded
 /// request for the head of the file (the init segment comes first). Used
 /// when the MPD states no key id.
-async fn remote_track_kid(content_url: &str) -> Result<[u8; 16]> {
+async fn remote_track_kid(content_url: &str, expiry: &Expiry) -> Result<[u8; 16]> {
     let limit = cenc::INIT_READ_LIMIT;
+    expiry.check(content_url)?;
     // The signed token is a path segment of the URL — strip it from errors.
-    let mut response = crate::downloader::plain_http_client()?
-        .get(content_url)
-        .header(
-            reqwest::header::USER_AGENT,
-            crate::downloader::CENC_USER_AGENT,
-        )
+    let mut response = crate::downloader::content_request(content_url)?
         .header(reqwest::header::RANGE, format!("bytes=0-{}", limit - 1))
         .send()
         .await
@@ -151,92 +149,110 @@ async fn remote_track_kid(content_url: &str) -> Result<[u8; 16]> {
     cenc::track_kid(&head).context("reading the audio track's key id from the content file")
 }
 
+/// Everything the CENC download of one title needs besides the license keys.
+struct CencJob<'a> {
+    /// The stream the MPD describes.
+    stream: &'a WidevineStream,
+    /// Destination of the encrypted media.
+    enc_path: &'a Path,
+    /// Its key sidecar.
+    wvkey_path: &'a Path,
+    /// The grant's content identity (resume across runs).
+    identity: Option<&'a ContentIdentity>,
+    /// Deadlines of the license and the signed URLs.
+    expiry: &'a Expiry,
+    /// Where the per-destination lock files live.
+    lock_dir: &'a Path,
+    /// `--force`: transfer again whatever is on disk.
+    force: bool,
+    /// Progress output.
+    mp: Option<&'a MultiProgress>,
+}
+
 /// Steps 2 and 3 of the Widevine path: settle the content key for the audio
-/// track, download the CENC file, and make sure the key that is returned
-/// (and stored in the `.wvkey` sidecar) is the one the **file on disk** is
-/// encrypted with. Returns the download outcome, the file and its key.
+/// track, bring the complete CENC file onto disk, and publish file and key
+/// together. Returns the download outcome, the file and its key.
 ///
-/// The sidecar is checked before every use — also under `--force`: a valid
-/// one for the track's key id is reused (no `drmlicense` call); a missing,
-/// damaged or wrong one is replaced by the matching license key. A fresh
-/// key stays in memory until the file on disk has been checked against it:
-/// the sidecar is never written for a file it does not fit, and a failed
-/// transfer never orphans a working file/key pair.
+/// The whole sequence runs under the destination's lock, so two processes
+/// never work on the same file. In order:
+///
+/// 1. The track's key id comes from the MPD, else from the head of the
+///    content file.
+/// 2. The sidecar is checked before every use — also under `--force`: a
+///    valid one for the track's key id is reused (no `drmlicense` call);
+///    otherwise the matching license key is requested and held in memory.
+/// 3. A complete local file whose track has another key id (or none that
+///    can be read) is replaced, even at an unchanged size.
+/// 4. The transfer ends with the complete file still under its `.part`
+///    name. Its **own** track key id must be the key's — only then is it
+///    renamed onto the destination, and the sidecar written after it. On
+///    any failure before that the previous file/key pair stays as it was.
+///
+/// A crash between rename and sidecar leaves a file without (or with the
+/// previous) sidecar; the next run finds the file complete and repairs the
+/// key without a new transfer.
 ///
 /// `fetch_license_keys` is called at most once, and only when the sidecar
 /// cannot serve the track.
-#[allow(clippy::too_many_arguments)]
 async fn download_cenc_with_key<F, Fut>(
-    stream: &WidevineStream,
-    enc_path: &Path,
-    wvkey_path: &Path,
-    content_size: Option<u64>,
-    version_tag: Option<&str>,
-    force: bool,
-    mp: Option<&MultiProgress>,
+    job: &CencJob<'_>,
     fetch_license_keys: F,
 ) -> Result<(DownloadOutcome, PathBuf, ContentKey)>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<ContentKey>>>,
 {
-    let track_kid = match stream.default_kid {
-        Some(kid) => kid,
-        None => remote_track_kid(&stream.content_url).await?,
-    };
-    let sidecar = read_wvkey(wvkey_path);
-    // The key id of a file already at the destination (None: no file, or
-    // not a readable CENC file — the download decides what happens to it).
-    let local_kid = cenc::file_track_kid(enc_path).ok().and_then(|kid| kid.ok());
+    with_target_lock(job.lock_dir, job.enc_path, || async {
+        let track_kid = match job.stream.default_kid {
+            Some(kid) => kid,
+            None => remote_track_kid(&job.stream.content_url, job.expiry).await?,
+        };
+        let (key, on_disk) = match read_wvkey(job.wvkey_path) {
+            Some(sidecar) if sidecar.kid == track_kid => (sidecar, true),
+            _ => (select_key(fetch_license_keys().await?, &track_kid)?, false),
+        };
 
-    let (key, previous, pending_write) = match sidecar {
-        Some(sidecar) if sidecar.kid == track_kid => (sidecar, None, false),
-        sidecar => {
-            let key = select_key(fetch_license_keys().await?, &track_kid)?;
-            // A sidecar that fits the local file stays usable for it.
-            let previous = sidecar.filter(|sidecar| local_kid == Some(sidecar.kid));
-            (key, previous, true)
+        // A file already at the destination is only kept when its track
+        // uses this key id; size alone cannot tell two encodes apart.
+        let stale_destination = job.enc_path.is_file()
+            && cenc::file_track_kid(job.enc_path)
+                .ok()
+                .and_then(|kid| kid.ok())
+                != Some(track_kid);
+        let staged = stage(&CencTransfer {
+            url: &job.stream.content_url,
+            dest: job.enc_path,
+            replace: job.force || stale_destination,
+            progress: job.mp,
+            // The CENC media is an fMP4 regardless of codec (AAC-LC, xHE,
+            // or a future Atmos) → audio/mp4.
+            expected_content_type: &["audio/mp4", "video/mp4"],
+            identity: job.identity,
+            expiry: job.expiry,
+        })
+        .await?;
+
+        // The file decides: its track key id must be the key's.
+        let staged_path = staged.path().to_path_buf();
+        let file_kid = cenc::file_track_kid(&staged_path)
+            .with_context(|| format!("reading {}", staged_path.display()))?
+            .with_context(|| format!("reading the audio track of {}", staged_path.display()))?;
+        if file_kid != key.kid {
+            return Err(anyhow!(
+                "the downloaded audio is encrypted with a different key id than the \
+                 manifest states — nothing was replaced; re-run with --force"
+            ));
         }
-    };
-
-    // The CENC media is an fMP4 regardless of codec (AAC-LC, xHE, or a
-    // future Atmos) → audio/mp4.
-    let (outcome, enc_dest) = download_cenc_to_file(
-        &stream.content_url,
-        enc_path,
-        content_size,
-        force,
-        mp,
-        &["audio/mp4", "video/mp4"],
-        // Gate a resumed CENC partial on the grant's content version (A9).
-        version_tag,
-    )
-    .await?;
-
-    // The file decides: its track key id must be the key's.
-    let file_kid = cenc::file_track_kid(&enc_dest)
-        .with_context(|| format!("reading {}", enc_dest.display()))?
-        .with_context(|| format!("reading the audio track of {}", enc_dest.display()))?;
-    let key = if file_kid == key.kid {
-        if pending_write {
-            write_wvkey(wvkey_path, &key)?;
+        let outcome = staged.outcome();
+        let enc_dest = staged
+            .publish()
+            .with_context(|| format!("moving the download to {}", job.enc_path.display()))?;
+        if !on_disk {
+            write_wvkey(job.wvkey_path, &key)?;
         }
-        key
-    } else if let Some(previous) = previous.filter(|previous| {
-        // Only for a file the download left untouched — never for bytes
-        // that were transferred in this run.
-        matches!(outcome, DownloadOutcome::AlreadyComplete) && previous.kid == file_kid
-    }) {
-        // The download kept the existing file, and its sidecar still fits.
-        previous
-    } else {
-        return Err(anyhow!(
-            "{} is encrypted with a different key id than the current license \
-             states for this title — re-run with --force to replace the file",
-            enc_dest.display()
-        ));
-    };
-    Ok((outcome, enc_dest, key))
+        Ok((outcome, enc_dest, key))
+    })
+    .await
 }
 
 /// The full Widevine audio path for one title: license → MPD → content key
@@ -328,6 +344,10 @@ pub(super) async fn download_audio_widevine(
         }
     };
     let pdf_url = license.pdf_url.clone();
+    // The license and each signed URL have their own deadline (issue #150):
+    // checked before the MPD fetch and before every media request.
+    let expiry = Expiry::new(license.expiration_date.as_deref());
+    expiry.check(&license.mpd_url)?;
     let mpd_xml = fetch_text(&license.mpd_url).await?;
     let stream = mpd::parse(&mpd_xml, &license.mpd_url)?;
     let format = stream.content_format.clone();
@@ -349,14 +369,21 @@ pub(super) async fn download_audio_widevine(
     let wvkey_path =
         crate::naming::sidecar_path(&enc_path).expect("a .cenc path always has a key-sidecar twin");
     // 3. download the CENC file (ranged, resumeable) and settle its key.
+    let identity = license.identity();
+    let lock_dir = crate::session::runtime_dir(ctx)
+        .join("audible")
+        .join("download-locks");
     let (outcome, enc_dest, key) = download_cenc_with_key(
-        &stream,
-        &enc_path,
-        &wvkey_path,
-        license.content_size,
-        license.version_tag().as_deref(),
-        force,
-        mp,
+        &CencJob {
+            stream: &stream,
+            enc_path: &enc_path,
+            wvkey_path: &wvkey_path,
+            identity: identity.as_ref(),
+            expiry: &expiry,
+            lock_dir: &lock_dir,
+            force,
+            mp,
+        },
         || license_keys(client, marketplace, asin, cdm, &stream.pssh_init_data),
     )
     .await?;
@@ -364,6 +391,13 @@ pub(super) async fn download_audio_widevine(
         eprintln!("{} already complete", enc_dest.display());
     }
     let enc_size = std::fs::metadata(&enc_dest).ok().map(|meta| meta.len());
+    // The license states the media size without the segment index; the
+    // file's size is the CDN's total. Kept for diagnosis only.
+    tracing::debug!(
+        license_size = ?license.content_size,
+        file_size = ?enc_size,
+        "CENC file complete"
+    );
     super::item::record_download(
         ctx,
         marketplace,
@@ -452,12 +486,7 @@ async fn fetch_text(url: &str) -> Result<String> {
     // The signed token is a path segment of `url`, and `reqwest::Error`
     // prints its URL — strip it from every error before it can reach the
     // user-facing error chain.
-    let text = crate::downloader::plain_http_client()?
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            crate::downloader::CENC_USER_AGENT,
-        )
+    let text = crate::downloader::content_request(url)?
         .send()
         .await
         .map_err(reqwest::Error::without_url)?
@@ -531,7 +560,7 @@ mod tests {
     }
 
     /// One download scenario: a temp dir, the planned paths and a server
-    /// that answers every media request with one complete response.
+    /// that serves the media by byte range.
     struct Scenario {
         _dir: tempfile::TempDir,
         server: wiremock::MockServer,
@@ -547,15 +576,7 @@ mod tests {
             let media = cenc::fixtures::cenc_file(served_kid, 64);
             let server = wiremock::MockServer::start().await;
             wiremock::Mock::given(wiremock::matchers::method("GET"))
-                .respond_with(
-                    wiremock::ResponseTemplate::new(206)
-                        .insert_header("Content-Type", "audio/mp4")
-                        .insert_header(
-                            "Content-Range",
-                            format!("bytes 0-{}/{}", media.len() - 1, media.len()).as_str(),
-                        )
-                        .set_body_bytes(media.clone()),
-                )
+                .respond_with(crate::downloader::cenc::testing::Cdn::new(&media))
                 .mount(&server)
                 .await;
             let dir = tempfile::tempdir().unwrap();
@@ -588,14 +609,21 @@ mod tests {
             force: bool,
             license: Vec<ContentKey>,
         ) -> Result<(DownloadOutcome, PathBuf, ContentKey)> {
+            let identity = ContentIdentity {
+                version_tag: "acr:1".into(),
+                file_version: Some("1".into()),
+            };
             download_cenc_with_key(
-                &self.stream(default_kid),
-                &self.enc_path,
-                &self.wvkey_path,
-                Some(self.media.len() as u64),
-                Some("acr:1"),
-                force,
-                None,
+                &CencJob {
+                    stream: &self.stream(default_kid),
+                    enc_path: &self.enc_path,
+                    wvkey_path: &self.wvkey_path,
+                    identity: Some(&identity),
+                    expiry: &Expiry::unknown(),
+                    lock_dir: &self._dir.path().join("locks"),
+                    force,
+                    mp: None,
+                },
                 || async {
                     self.license_calls
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -609,14 +637,25 @@ mod tests {
             self.license_calls.load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        async fn media_requests(&self) -> usize {
-            self.server.received_requests().await.unwrap().len()
+        /// The `Range` header of every media request so far.
+        async fn ranges(&self) -> Vec<String> {
+            self.server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|request| request.headers["range"].to_str().unwrap().to_owned())
+                .collect()
         }
 
         /// No temp file of the atomic sidecar writer is left behind.
         fn assert_no_tmp_files(&self) {
             for entry in std::fs::read_dir(self._dir.path()).unwrap() {
-                let name = entry.unwrap().file_name();
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
                 let name = name.to_string_lossy();
                 assert!(crate::fsutil::tmp_name_target(&name).is_none(), "{name}");
             }
@@ -686,6 +725,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, DownloadOutcome::Downloaded));
+        assert_eq!(path, scenario.enc_path);
         assert_eq!(std::fs::read(&path).unwrap(), scenario.media);
         assert_eq!((chosen.kid, chosen.key[0]), (KID_B, 0x0B));
         let stored = read_wvkey(&scenario.wvkey_path).unwrap();
@@ -693,7 +733,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(mode(&scenario.wvkey_path), 0o600);
         assert_eq!(scenario.license_calls(), 1);
-        assert_eq!(scenario.media_requests().await, 1);
+        assert_eq!(scenario.ranges().await, ["bytes=0-"]);
         scenario.assert_no_tmp_files();
     }
 
@@ -703,12 +743,7 @@ mod tests {
         let scenario = Scenario::new(KID_B).await;
         let (_, _, chosen) = scenario.run(None, false, two_key_license()).await.unwrap();
         assert_eq!((chosen.kid, chosen.key[0]), (KID_B, 0x0B));
-        let requests = scenario.server.received_requests().await.unwrap();
-        let ranges: Vec<&str> = requests
-            .iter()
-            .map(|request| request.headers["range"].to_str().unwrap())
-            .collect();
-        assert_eq!(ranges, ["bytes=0-1048575", "bytes=0-"]);
+        assert_eq!(scenario.ranges().await, ["bytes=0-1048575", "bytes=0-"]);
     }
 
     #[tokio::test]
@@ -722,12 +757,13 @@ mod tests {
         assert!(error.to_string().contains("no key for the audio track"));
         assert!(!scenario.wvkey_path.exists());
         assert!(!scenario.enc_path.exists());
-        assert_eq!(scenario.media_requests().await, 0);
+        assert!(scenario.ranges().await.is_empty());
     }
 
-    /// The MPD names one key id, the served file uses another: no key fits.
+    /// The MPD names one key id, the served file uses another: the finished
+    /// `.part` is not published and no sidecar is written.
     #[tokio::test]
-    async fn track_kid_contradicting_the_mpd_is_an_error() {
+    async fn track_kid_contradicting_the_mpd_is_not_published() {
         let scenario = Scenario::new(KID_A).await;
         let error = scenario
             .run(Some(KID_B), false, two_key_license())
@@ -735,8 +771,29 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("different key id"), "{error}");
-        // No sidecar is written for a file it does not fit.
+        assert!(!scenario.enc_path.exists());
         assert!(!scenario.wvkey_path.exists());
+    }
+
+    /// … and a previous file/key pair survives that untouched.
+    #[tokio::test]
+    async fn kid_mismatch_keeps_the_previous_pair() {
+        let scenario = Scenario::new(KID_A).await;
+        // The previous pair: an older encode under a third key id.
+        let kid_c = [0xC3; 16];
+        let old_media = cenc::fixtures::cenc_file(kid_c, 16);
+        std::fs::write(&scenario.enc_path, &old_media).unwrap();
+        write_wvkey(&scenario.wvkey_path, &key(kid_c, 0x0C)).unwrap();
+        let old_sidecar = std::fs::read(&scenario.wvkey_path).unwrap();
+
+        assert!(
+            scenario
+                .run(Some(KID_B), false, two_key_license())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&scenario.enc_path).unwrap(), old_media);
+        assert_eq!(std::fs::read(&scenario.wvkey_path).unwrap(), old_sidecar);
     }
 
     /// The bounded read of the content file's head must not leak the
@@ -749,9 +806,13 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(403))
             .mount(&server)
             .await;
-        let error = remote_track_kid(&format!("{}/{token}/book.mp4?ss_sec=20", server.uri()))
-            .await
-            .unwrap_err();
+        // The synthetic token's `exp` is 1 ms; the clock stands before it.
+        let error = remote_track_kid(
+            &format!("{}/{token}/book.mp4?ss_sec=20", server.uri()),
+            &Expiry::with_clock(None, || 0),
+        )
+        .await
+        .unwrap_err();
         let chain = format!("{error:#} / {error:?}");
         assert!(chain.contains("403"), "{chain}");
         assert!(!chain.contains(&token), "{chain}");
@@ -770,7 +831,8 @@ mod tests {
 
     /// The pre-fix state: a complete file, and a sidecar holding the
     /// license's *first* key. The sidecar is replaced — with and without
-    /// `--force` — and the complete file is kept without `--force`.
+    /// `--force`. Without `--force` the file stays: the only media request
+    /// is the one-byte size probe.
     #[tokio::test]
     async fn wrong_sidecar_is_replaced_also_under_force() {
         for force in [false, true] {
@@ -793,22 +855,49 @@ mod tests {
             #[cfg(unix)]
             assert_eq!(mode(&scenario.wvkey_path), 0o600);
             assert_eq!(scenario.license_calls(), 1);
-            assert_eq!(scenario.media_requests().await, usize::from(force));
+            let expected = if force { "bytes=0-" } else { "bytes=0-0" };
+            assert_eq!(scenario.ranges().await, [expected]);
             scenario.assert_no_tmp_files();
         }
     }
 
-    /// A damaged sidecar counts as missing.
+    /// The state after a crash between the media rename and the sidecar
+    /// write: a complete file without (or with a damaged) sidecar. The
+    /// size probe and the key repair are all that is needed.
     #[tokio::test]
-    async fn damaged_sidecar_is_replaced() {
+    async fn missing_or_damaged_sidecar_is_repaired_without_a_transfer() {
+        for damaged in [false, true] {
+            let scenario = Scenario::new(KID_B).await;
+            std::fs::write(&scenario.enc_path, &scenario.media).unwrap();
+            if damaged {
+                std::fs::write(&scenario.wvkey_path, b"{ torn").unwrap();
+            }
+            let (outcome, _, _) = scenario
+                .run(Some(KID_B), false, two_key_license())
+                .await
+                .unwrap();
+            assert!(matches!(outcome, DownloadOutcome::AlreadyComplete));
+            let stored = read_wvkey(&scenario.wvkey_path).unwrap();
+            assert_eq!((stored.kid, stored.key[0]), (KID_B, 0x0B));
+            assert_eq!(scenario.ranges().await, ["bytes=0-0"]);
+        }
+    }
+
+    /// Running twice: the second run needs the size probe and nothing else
+    /// — no license, no transfer (the `--no-db-write --dir` case, where no
+    /// database record can short-cut the title).
+    #[tokio::test]
+    async fn second_run_only_probes_the_size() {
         let scenario = Scenario::new(KID_B).await;
-        std::fs::write(&scenario.wvkey_path, b"{ torn").unwrap();
         scenario
             .run(Some(KID_B), false, two_key_license())
             .await
             .unwrap();
-        let stored = read_wvkey(&scenario.wvkey_path).unwrap();
-        assert_eq!((stored.kid, stored.key[0]), (KID_B, 0x0B));
+        let (outcome, _, chosen) = scenario.run(Some(KID_B), false, Vec::new()).await.unwrap();
+        assert!(matches!(outcome, DownloadOutcome::AlreadyComplete));
+        assert_eq!((chosen.kid, chosen.key[0]), (KID_B, 0x0B));
+        assert_eq!(scenario.license_calls(), 1);
+        assert_eq!(scenario.ranges().await, ["bytes=0-", "bytes=0-0"]);
     }
 
     /// A working pair for another key id (an older encode) survives a
@@ -827,28 +916,32 @@ mod tests {
             .mount(&scenario.server)
             .await;
         let error = scenario
-            .run(Some(KID_B), true, two_key_license())
+            .run(Some(KID_B), false, two_key_license())
             .await
             .err()
             .unwrap();
         // The failure is the transfer's, not an earlier step's.
         assert!(error.to_string().contains("500"), "{error}");
         assert_eq!(scenario.license_calls(), 1);
-        assert_eq!(scenario.media_requests().await, 1);
+        assert_eq!(scenario.ranges().await, ["bytes=0-"]);
         assert_eq!(std::fs::read(&scenario.enc_path).unwrap(), old_media);
         assert_eq!(std::fs::read(&scenario.wvkey_path).unwrap(), old_sidecar);
         scenario.assert_no_tmp_files();
     }
 
-    /// … and once the transfer replaced the file, the sidecar follows.
+    /// A complete file of another key id is replaced even at the **same
+    /// size** — without `--force`, and without a size probe that could
+    /// only confirm the misleading size. Medium first, then the sidecar.
     #[tokio::test]
-    async fn replaced_file_gets_its_new_key() {
+    async fn file_of_another_key_id_is_replaced_at_equal_size() {
         let scenario = Scenario::new(KID_B).await;
-        std::fs::write(&scenario.enc_path, cenc::fixtures::cenc_file(KID_A, 16)).unwrap();
+        let old_media = cenc::fixtures::cenc_file(KID_A, 64);
+        assert_eq!(old_media.len(), scenario.media.len());
+        std::fs::write(&scenario.enc_path, &old_media).unwrap();
         write_wvkey(&scenario.wvkey_path, &key(KID_A, 0x0A)).unwrap();
 
         let (outcome, path, chosen) = scenario
-            .run(Some(KID_B), true, two_key_license())
+            .run(Some(KID_B), false, two_key_license())
             .await
             .unwrap();
         assert!(matches!(outcome, DownloadOutcome::Downloaded));
@@ -856,38 +949,74 @@ mod tests {
         assert_eq!((chosen.kid, chosen.key[0]), (KID_B, 0x0B));
         let stored = read_wvkey(&scenario.wvkey_path).unwrap();
         assert_eq!((stored.kid, stored.key[0]), (KID_B, 0x0B));
+        assert_eq!(scenario.ranges().await, ["bytes=0-"]);
     }
 
-    /// When the download keeps an existing file of another key id (same
-    /// size, so "already complete"), that file's own sidecar keeps serving
-    /// it — the fresh key is never paired with a file it does not fit.
+    /// A destination that is no readable CENC file (e.g. cut off inside
+    /// its header by the pre-fix transfer) is replaced as well.
     #[tokio::test]
-    async fn kept_file_of_another_key_id_keeps_its_own_key() {
+    async fn unreadable_destination_is_replaced() {
         let scenario = Scenario::new(KID_B).await;
-        let old_media = cenc::fixtures::cenc_file(KID_A, 64);
-        assert_eq!(old_media.len(), scenario.media.len());
-        std::fs::write(&scenario.enc_path, &old_media).unwrap();
-        write_wvkey(&scenario.wvkey_path, &key(KID_A, 0x0A)).unwrap();
-
-        let (outcome, _, chosen) = scenario
+        std::fs::write(&scenario.enc_path, &scenario.media[..20]).unwrap();
+        let (outcome, path, _) = scenario
             .run(Some(KID_B), false, two_key_license())
             .await
             .unwrap();
-        assert!(matches!(outcome, DownloadOutcome::AlreadyComplete));
-        assert_eq!((chosen.kid, chosen.key[0]), (KID_A, 0x0A));
-        let stored = read_wvkey(&scenario.wvkey_path).unwrap();
-        assert_eq!((stored.kid, stored.key[0]), (KID_A, 0x0A));
+        assert!(matches!(outcome, DownloadOutcome::Downloaded));
+        assert_eq!(std::fs::read(&path).unwrap(), scenario.media);
+    }
 
-        // Without a fitting sidecar there is no key for that file (the
-        // license here offers only the current track's key).
-        std::fs::remove_file(&scenario.wvkey_path).unwrap();
-        let error = scenario
-            .run(Some(KID_B), false, vec![key(KID_B, 0x0B)])
+    /// A destination that is being downloaded by another process is
+    /// reported at once; nothing is requested.
+    #[tokio::test]
+    async fn locked_destination_is_reported_as_busy() {
+        let scenario = Scenario::new(KID_B).await;
+        let lock_dir = scenario._dir.path().join("locks");
+        let held: Result<()> = with_target_lock(&lock_dir, &scenario.enc_path, || async {
+            let error = scenario
+                .run(Some(KID_B), false, two_key_license())
+                .await
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("already running"), "{error}");
+            Ok(())
+        })
+        .await;
+        held.unwrap();
+        assert!(scenario.ranges().await.is_empty());
+        assert_eq!(scenario.license_calls(), 0);
+        // Once the first holder is done the destination is free again.
+        scenario
+            .run(Some(KID_B), false, two_key_license())
             .await
-            .err()
             .unwrap();
-        assert!(error.to_string().contains("--force"), "{error}");
-        assert!(!scenario.wvkey_path.exists());
+    }
+
+    #[tokio::test]
+    async fn expired_url_stops_before_any_media_request() {
+        let scenario = Scenario::new(KID_B).await;
+        let token = crate::downloader::expiry::token_segment(&serde_json::json!({"exp": 1000}));
+        let mut stream = scenario.stream(None);
+        stream.content_url = format!("{}/{token}/book.mp4", scenario.server.uri());
+        let error = download_cenc_with_key(
+            &CencJob {
+                stream: &stream,
+                enc_path: &scenario.enc_path,
+                wvkey_path: &scenario.wvkey_path,
+                identity: None,
+                expiry: &Expiry::with_clock(None, || 1000),
+                lock_dir: &scenario._dir.path().join("locks"),
+                force: false,
+                mp: None,
+            },
+            || async { Ok(two_key_license()) },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("URL expired"), "{error}");
+        assert!(!error.to_string().contains(&token), "{error}");
+        assert!(scenario.ranges().await.is_empty());
     }
 
     #[test]

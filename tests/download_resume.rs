@@ -634,3 +634,82 @@ async fn cenc_error_pages_never_carry_the_signed_url() {
     assert!(!chain.contains(&token), "{chain}");
     assert!(!chain.contains("ss_sec"), "{chain}");
 }
+
+/// Issue #150 through the public API: the CDN answers `bytes=0-` with a
+/// short `206` (the license would say 20 bytes, the HTTP total is 24).
+/// The transfer follows the ranges 0-7, 8-19 and 20-23 to the HTTP total,
+/// and a second call finds the published file complete with one probe.
+#[tokio::test]
+async fn cenc_transfer_follows_short_ranges_to_the_http_total() {
+    use audible_rs::downloader::DownloadError;
+    use audible_rs::downloader::cenc::{CencTransfer, ContentIdentity, stage, with_target_lock};
+    use audible_rs::downloader::expiry::Expiry;
+
+    const BODY: &[u8] = b"0123456789ABCDEFGHIJklmn";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(|request: &Request| {
+            let range = request.headers["range"].to_str().unwrap();
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let start: usize = start.parse().unwrap();
+            // The response ends at the next boundary (8, 20) or the end.
+            let cut = [8usize, 20, 24]
+                .into_iter()
+                .find(|cut| *cut > start)
+                .unwrap();
+            let last = end.parse::<usize>().map_or(cut - 1, |end| end.min(cut - 1));
+            ResponseTemplate::new(206)
+                .insert_header("Content-Type", "audio/mp4")
+                .insert_header("Content-Range", format!("bytes {start}-{last}/24").as_str())
+                .set_body_bytes(&BODY[start..=last])
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("Book.AAC_44_128.cenc");
+    let locks = dir.path().join("locks");
+    let url = format!("{}/book.mp4", server.uri());
+    let identity = ContentIdentity {
+        version_tag: "acr:1".into(),
+        file_version: Some("1".into()),
+    };
+    let expiry = Expiry::unknown();
+    let transfer = CencTransfer {
+        url: &url,
+        dest: &dest,
+        replace: false,
+        progress: None,
+        expected_content_type: &["audio/mp4"],
+        identity: Some(&identity),
+        expiry: &expiry,
+    };
+    let run = || async {
+        let outcome: Result<DownloadOutcome, DownloadError> =
+            with_target_lock(&locks, &dest, || async {
+                let staged = stage(&transfer).await?;
+                let outcome = staged.outcome();
+                staged.publish()?;
+                Ok(outcome)
+            })
+            .await;
+        outcome.unwrap()
+    };
+
+    assert_eq!(run().await, DownloadOutcome::Downloaded);
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert_eq!(run().await, DownloadOutcome::AlreadyComplete);
+
+    let ranges: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.headers["range"].to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ranges, ["bytes=0-", "bytes=8-", "bytes=20-", "bytes=0-0"]);
+}
