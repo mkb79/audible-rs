@@ -24,7 +24,7 @@ use futures::StreamExt as _;
 use indicatif::{MultiProgress, ProgressBar};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
 use super::expiry::Expiry;
 use super::{
@@ -422,6 +422,10 @@ pub async fn stage(transfer: &CencTransfer<'_>) -> Result<Staged, DownloadError>
     let part = part_path(dest);
     let marker_path = version_marker_path(&part);
 
+    // What a probe of this call learned about the object: its total and,
+    // if sent, its version id.
+    let mut seen: Option<(u64, Option<String>)> = None;
+
     // A finished destination: compare its size with the object's current
     // total. A truncated file from an earlier release (it stopped after the
     // first range) is smaller and gets replaced.
@@ -436,17 +440,26 @@ pub async fn stage(transfer: &CencTransfer<'_>) -> Result<Staged, DownloadError>
                     dest: dest.to_path_buf(),
                 });
             }
-            _ => tracing::warn!(
-                file = %dest.display(),
-                "the existing file does not have the size of the current content — replacing it"
-            ),
+            probed => {
+                if let Probe::Size {
+                    total,
+                    object_version,
+                } = probed
+                {
+                    seen = Some((total, object_version));
+                }
+                tracing::warn!(
+                    file = %dest.display(),
+                    "the existing file does not have the size of the current content — replacing it"
+                );
+            }
         }
     }
 
     let start = if transfer.replace {
         Start::Zero
     } else {
-        match plan_start(transfer, &part, &marker_path).await? {
+        match plan_start(transfer, &part, &marker_path, seen.as_ref()).await? {
             Planned::Start(start) => start,
             Planned::Complete => {
                 return Ok(Staged::Part {
@@ -472,11 +485,14 @@ enum Planned {
     Complete,
 }
 
-/// Decides from the local partial and its marker how to continue.
+/// Decides from the local partial and its marker how to continue. `seen`
+/// is what a probe of this call already said about the object (its total
+/// and version id): a partial of another object is not resumed.
 async fn plan_start(
     transfer: &CencTransfer<'_>,
     part: &Path,
     marker_path: &Path,
+    seen: Option<&(u64, Option<String>)>,
 ) -> Result<Planned, DownloadError> {
     let offset = match tokio::fs::metadata(part).await {
         Ok(meta) => meta.len(),
@@ -490,6 +506,18 @@ async fn plan_start(
     }
     match read_marker(marker_path) {
         StoredMarker::Json(marker) if marker.belongs_to(identity) => {
+            if let Some((total, version)) = seen {
+                let other_object = matches!(
+                    (&marker.object_version_id, version),
+                    (Some(recorded), Some(current)) if recorded != current
+                );
+                if other_object {
+                    announce(transfer, OBJECT_CHANGED);
+                }
+                if other_object || *total != marker.http_total {
+                    return Ok(Planned::Start(Start::Zero));
+                }
+            }
             if offset < marker.http_total {
                 return Ok(Planned::Start(Start::Resume { offset, marker }));
             }
@@ -714,10 +742,16 @@ async fn run_transfer(
                     write_marker(marker_path, &updated)?;
                     *known = updated;
                 }
-                tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .open(part)
-                    .await?
+                // Opened for writing, not appending: an append handle
+                // cannot be truncated on every platform, and an overlong
+                // response has to be cut back off the file.
+                let mut file = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+                if file.seek(std::io::SeekFrom::End(0)).await? != offset {
+                    return Err(protocol(
+                        "the partial file changed size during the transfer",
+                    ));
+                }
+                file
             };
             if etag.is_none() {
                 etag = current_etag;
@@ -864,18 +898,19 @@ async fn write_body(
 
     // Whatever happened, what was written must reach the disk: the next
     // run resumes from the file's length.
-    let flushed = async {
-        file.flush().await?;
-        if overran {
-            file.set_len(offset).await?;
-        }
-        file.sync_data().await
-    }
-    .await;
+    // Each step is attempted whatever the one before it returned: a failed
+    // flush must not keep the bytes of an overlong response in the file.
+    let flushed = file.flush().await;
+    let rolled_back = if overran {
+        file.set_len(offset).await
+    } else {
+        Ok(())
+    };
+    let synced = file.sync_data().await;
     // A failed write to disk is reported before a failed stream: it is the
     // one that needs the user's attention, and the next run cannot trust
     // the file's length without it.
-    flushed?;
+    flushed.and(rolled_back).and(synced)?;
     streamed?;
     Ok(())
 }
@@ -1605,6 +1640,48 @@ mod tests {
         std::fs::write(&fixture.dest, BODY).unwrap();
         let staged = fixture.stage().await.unwrap();
         assert_eq!(staged.outcome(), DownloadOutcome::AlreadyComplete);
+    }
+
+    /// A truncated destination next to a partial: what the destination's
+    /// probe says about the object decides whether the partial is resumed.
+    #[tokio::test]
+    async fn destination_probe_can_invalidate_the_partial() {
+        // (marker total, marker id, id the probe reports, resumed?)
+        for (marker_total, recorded, probed, resumed) in [
+            (24, Some("A"), Some("B"), false),
+            (30, Some("A"), Some("A"), false),
+            (24, Some("A"), Some("A"), true),
+            (24, Some("A"), None, true),
+            (24, None, Some("B"), true),
+        ] {
+            let fixture = Fixture::new(move |request: &Request| {
+                let (start, end) = match requested_range(request) {
+                    Some((0, Some(0))) => (0, 0),
+                    Some((start, None)) => (start, 23),
+                    _ => return ResponseTemplate::new(500),
+                };
+                let response = partial(BODY, start, end);
+                match probed {
+                    Some(id) => response.insert_header("x-amz-version-id", id),
+                    None => response,
+                }
+            })
+            .await;
+            std::fs::write(&fixture.dest, &BODY[..8]).unwrap();
+            fixture.partial(&BODY[..12], marker_total, recorded);
+            let staged = fixture.stage().await.unwrap();
+            let expected = if resumed {
+                ["bytes=0-0", "bytes=12-"]
+            } else {
+                ["bytes=0-0", "bytes=0-"]
+            };
+            assert_eq!(
+                fixture.ranges().await,
+                expected,
+                "{marker_total} {recorded:?} {probed:?}"
+            );
+            publish_body(&fixture, staged);
+        }
     }
 
     /// A success status with another content type is an error page, not
