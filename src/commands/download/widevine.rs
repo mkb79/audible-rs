@@ -310,6 +310,9 @@ fn decrypted_ext(codec: &str) -> &'static str {
 /// the signed CloudFront URL is picky, like the CENC content host). Shares the
 /// timeout'd, uncompressed client with the CENC download (AUD-98).
 async fn fetch_text(url: &str) -> Result<String> {
+    // The signed token is a path segment of `url`, and `reqwest::Error`
+    // prints its URL — strip it from every error before it can reach the
+    // user-facing error chain.
     let text = crate::downloader::plain_http_client()?
         .get(url)
         .header(
@@ -317,16 +320,59 @@ async fn fetch_text(url: &str) -> Result<String> {
             crate::downloader::CENC_USER_AGENT,
         )
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?
         .text()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
     Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synthetic signed URL path token of the observed shape: a 36-char
+    /// prefix followed by a JWT, all in one path segment.
+    fn path_token() -> String {
+        format!(
+            "{}.eyJhbGciOiJ4In0.eyJleHAiOjF9.c2lnbmF0dXJl",
+            "a".repeat(36)
+        )
+    }
+
+    #[tokio::test]
+    async fn fetch_text_errors_never_carry_the_signed_url() {
+        let token = path_token();
+
+        // HTTP error status.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let error = fetch_text(&format!("{}/{token}/book.mpd?ss_sec=20", server.uri()))
+            .await
+            .unwrap_err();
+        let chain = format!("{error:#} / {error:?}");
+        assert!(chain.contains("403"), "{chain}");
+        assert!(!chain.contains(&token), "{chain}");
+        assert!(!chain.contains("ss_sec"), "{chain}");
+
+        // Transport error: a port nothing listens on.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let error = fetch_text(&format!("http://{addr}/{token}/book.mpd?ss_sec=20"))
+            .await
+            .unwrap_err();
+        let chain = format!("{error:#} / {error:?}");
+        assert!(chain.contains("error sending request"), "{chain}");
+        assert!(!chain.contains(&token), "{chain}");
+        assert!(!chain.contains("ss_sec"), "{chain}");
+    }
 
     #[test]
     fn decrypted_ext_by_codec() {

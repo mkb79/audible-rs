@@ -36,8 +36,13 @@ pub enum DownloadError {
     #[error(transparent)]
     Api(#[from] ApiError),
     /// The HTTP transfer failed.
+    ///
+    /// Always built through the `From` impl below, which strips the request
+    /// URL: content URLs are signed (a CloudFront query signature for aaxc,
+    /// a token **path segment** for Widevine), and `reqwest::Error` prints
+    /// its URL in `Display`.
     #[error("download transfer failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     /// Filesystem access failed.
     #[error("download IO failed: {0}")]
     Io(#[from] std::io::Error),
@@ -74,6 +79,12 @@ pub enum DownloadError {
          file seems to have changed; the partial was discarded, retry to start clean"
     )]
     SizeMismatch { written: u64, expected: u64 },
+}
+
+impl From<reqwest::Error> for DownloadError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
 
 /// Outcome of a resumable download.
@@ -638,9 +649,15 @@ pub(crate) fn is_resume_artifact(name: &str) -> bool {
     name.ends_with(PART_SUFFIX) || name.ends_with(VERSION_MARKER_SUFFIX)
 }
 
-/// Drops the query string (CloudFront signature) from a URL for logging.
-fn redact_url(url: &str) -> String {
-    url.split('?').next().unwrap_or(url).to_owned()
+/// Reduces a content URL to its host for logging. Signed URLs carry their
+/// secret in the query (CloudFront signature, aaxc) or in a **path segment**
+/// (the Widevine token), so neither may reach a log line — the host is the
+/// only part that is safe and still useful for diagnosis.
+pub(crate) fn redact_url(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<unparseable url>".to_owned())
 }
 
 #[cfg(test)]
@@ -790,11 +807,22 @@ mod tests {
     }
 
     #[test]
-    fn redact_strips_query() {
+    fn redact_keeps_only_the_host() {
         assert_eq!(
             redact_url("https://cds.audible.de/x.aaxc?Policy=secret&Signature=s"),
-            "https://cds.audible.de/x.aaxc"
+            "cds.audible.de"
         );
+        // The Widevine token sits in the path: a 36-char prefix followed by
+        // a JWT (four dot-separated parts in one segment).
+        let token = format!(
+            "{}.eyJhbGciOiJ4In0.eyJleHAiOjF9.c2lnbmF0dXJl",
+            "a".repeat(36)
+        );
+        let redacted = redact_url(&format!(
+            "https://cdn.example/{token}/segment-base/book/1/cenc/g1/book.mp4?sidx=1&ss_sec=20"
+        ));
+        assert_eq!(redacted, "cdn.example");
+        assert_eq!(redact_url("not a url"), "<unparseable url>");
     }
 
     #[test]
