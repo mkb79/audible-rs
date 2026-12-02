@@ -267,6 +267,17 @@ fn response_range(response: &reqwest::Response) -> Result<ContentRange, Download
         .ok_or_else(|| protocol("the 206 response has no usable Content-Range"))
 }
 
+/// A `200` is the whole object from byte zero. One that also carries a
+/// `Content-Range` contradicts itself — its length is not a total.
+fn reject_ranged_full_response(response: &reqwest::Response) -> Result<(), DownloadError> {
+    if response.headers().contains_key(CONTENT_RANGE) {
+        return Err(protocol(
+            "the server sent a full response that carries a Content-Range",
+        ));
+    }
+    Ok(())
+}
+
 /// Sends one ranged media request. The deadline is checked first; the
 /// player User-Agent and a `Range` header are always sent, `If-Range`
 /// never (the CDN answers it with 403).
@@ -317,6 +328,13 @@ enum Probe {
 /// caller leaves the local state untouched.
 async fn probe(transfer: &CencTransfer<'_>, position: u64) -> Result<Probe, DownloadError> {
     let response = send_range(transfer, format!("bytes={position}-{position}")).await?;
+    // An error page served with a success status says nothing about the
+    // media file's size.
+    let response = if response.status().is_success() {
+        check_content_type(transfer, response).await?
+    } else {
+        response
+    };
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {
             let range = response_range(&response)?;
@@ -351,16 +369,19 @@ async fn probe(transfer: &CencTransfer<'_>, position: u64) -> Result<Probe, Down
                 object_version,
             })
         }
-        StatusCode::OK => match content_length_header(&response)? {
-            // The header is enough; the body is dropped unread.
-            Some(total) if total > 0 => Ok(Probe::Size {
-                total,
-                object_version: object_version(&response),
-            }),
-            _ => Err(protocol(
-                "the size probe was answered without a usable length",
-            )),
-        },
+        StatusCode::OK => {
+            reject_ranged_full_response(&response)?;
+            match content_length_header(&response)? {
+                // The header is enough; the body is dropped unread.
+                Some(total) if total > 0 => Ok(Probe::Size {
+                    total,
+                    object_version: object_version(&response),
+                }),
+                _ => Err(protocol(
+                    "the size probe was answered without a usable length",
+                )),
+            }
+        }
         StatusCode::RANGE_NOT_SATISFIABLE if position > 0 => Ok(Probe::PastEnd),
         status => Err(DownloadError::Status(status)),
     }
@@ -530,6 +551,12 @@ async fn run_transfer(
     // file: from then on the total is fixed and a change is an error.
     let mut accepted = false;
     let mut etag: Option<String> = None;
+    // The object version the bytes on disk belong to: from the marker, else
+    // the first one a response of this call carried — a grant without
+    // identity has no marker, but its ranges must still be one object.
+    let mut object_id = marker
+        .as_ref()
+        .and_then(|marker| marker.object_version_id.clone());
     let mut bar: Option<ProgressBar> = None;
 
     tracing::info!(
@@ -555,7 +582,7 @@ async fn run_transfer(
                     "the server rejects the resume offset — restarting from byte 0"
                 );
                 (restarted, offset, marker, migrating, accepted) = (true, 0, None, false, false);
-                (known_total, etag) = (None, None);
+                (known_total, etag, object_id) = (None, None, None);
                 continue;
             }
 
@@ -563,6 +590,7 @@ async fn run_transfer(
                 // A full replacement from byte zero — only with an explicit
                 // positive length, or there is no way to tell a complete
                 // body from a connection that closed early.
+                reject_ranged_full_response(&response)?;
                 let total = match content_length_header(&response)? {
                     Some(total) if total > 0 => total,
                     _ => {
@@ -617,12 +645,7 @@ async fn run_transfer(
 
             // Does this response continue the bytes already on disk?
             let total_changed = known_total.is_some_and(|total| total != range.total);
-            let version_changed = match (
-                marker
-                    .as_ref()
-                    .and_then(|marker| marker.object_version_id.as_ref()),
-                &current_version,
-            ) {
+            let version_changed = match (&object_id, &current_version) {
                 (Some(recorded), Some(current)) => recorded != current,
                 _ => false,
             };
@@ -648,7 +671,7 @@ async fn run_transfer(
                     );
                 }
                 (restarted, offset, marker, migrating, accepted) = (true, 0, None, false, false);
-                (known_total, etag) = (None, None);
+                (known_total, etag, object_id) = (None, None, None);
                 continue;
             }
 
@@ -698,6 +721,9 @@ async fn run_transfer(
             };
             if etag.is_none() {
                 etag = current_etag;
+            }
+            if object_id.is_none() {
+                object_id = current_version;
             }
             known_total = Some(range.total);
             accepted = true;
@@ -771,7 +797,9 @@ async fn begin_from_zero(
 /// Appends exactly `expected` body bytes to `file`, which holds `offset`
 /// bytes of a file of `total` bytes.
 ///
-/// - A chunk that would exceed `expected` is rejected before it is written.
+/// - A chunk that would exceed `expected` is rejected before it is written,
+///   and the file is cut back to `offset`: a response that sends more than
+///   it announced is not the range it claims to be, so none of it is kept.
 /// - The **last byte of the whole file** is written only after the body
 ///   ended cleanly. A partial whose length equals the total therefore
 ///   always stems from a response that was read to its regular end — which
@@ -789,6 +817,7 @@ async fn write_body(
     let completes_file = offset.checked_add(expected) == Some(total);
     let mut received: u64 = 0;
     let mut held_back: Option<u8> = None;
+    let mut overran = false;
     let mut body = response.bytes_stream();
 
     let streamed: Result<(), DownloadError> = async {
@@ -797,10 +826,13 @@ async fn write_body(
             if chunk.is_empty() {
                 continue;
             }
-            let after = received
+            let Some(after) = received
                 .checked_add(chunk.len() as u64)
                 .filter(|after| *after <= expected)
-                .ok_or_else(|| protocol("the server sent more data than it announced"))?;
+            else {
+                overran = true;
+                return Err(protocol("the server sent more data than it announced"));
+            };
             if let Some(byte) = held_back.take() {
                 file.write_all(&[byte]).await?;
             }
@@ -834,11 +866,17 @@ async fn write_body(
     // run resumes from the file's length.
     let flushed = async {
         file.flush().await?;
+        if overran {
+            file.set_len(offset).await?;
+        }
         file.sync_data().await
     }
     .await;
-    streamed?;
+    // A failed write to disk is reported before a failed stream: it is the
+    // one that needs the user's attention, and the next run cannot trust
+    // the file's length without it.
     flushed?;
+    streamed?;
     Ok(())
 }
 
@@ -1569,7 +1607,79 @@ mod tests {
         assert_eq!(staged.outcome(), DownloadOutcome::AlreadyComplete);
     }
 
+    /// A success status with another content type is an error page, not
+    /// the media file: its length confirms nothing.
+    #[tokio::test]
+    async fn probe_checks_the_content_type() {
+        let fixture = Fixture::new(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/html")
+                .set_body_bytes(BODY),
+        )
+        .await;
+        std::fs::write(&fixture.dest, BODY).unwrap();
+        assert!(matches!(
+            fixture.stage().await,
+            Err(DownloadError::ContentType { .. })
+        ));
+        assert_eq!(std::fs::read(&fixture.dest).unwrap(), BODY);
+    }
+
     // ---- 200 and 416 ----------------------------------------------------
+
+    /// A `200` that carries a `Content-Range` is no full file: neither the
+    /// transfer nor the probe takes its length for a total.
+    #[tokio::test]
+    async fn full_response_with_a_content_range_is_rejected() {
+        let ranged_200 = || {
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "audio/mp4")
+                .insert_header("Content-Range", "bytes 12-23/24")
+                .set_body_bytes(&BODY[12..])
+        };
+        // On a resume: the partial and its marker stay as they were.
+        let fixture = Fixture::new(ranged_200()).await;
+        fixture.partial(&BODY[..12], 24, None);
+        let message = protocol_message(fixture.stage().await.unwrap_err());
+        assert!(message.contains("carries a Content-Range"), "{message}");
+        assert_eq!(fixture.part_bytes(), &BODY[..12]);
+        assert_eq!(fixture.marker().http_total, 24);
+
+        // On the size probe of a finished file.
+        let fixture = Fixture::new(ranged_200()).await;
+        std::fs::write(&fixture.dest, &BODY[12..]).unwrap();
+        let message = protocol_message(fixture.stage().await.unwrap_err());
+        assert!(message.contains("carries a Content-Range"), "{message}");
+        assert_eq!(std::fs::read(&fixture.dest).unwrap(), &BODY[12..]);
+    }
+
+    /// Without a content identity there is no marker — the ranges of one
+    /// call must still come from one object version.
+    #[tokio::test]
+    async fn object_version_change_is_seen_without_a_marker() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let fixture = Fixture::new(move |request: &Request| {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            match (call, requested_range(request)) {
+                (0, Some((0, None))) => partial(BODY, 0, 7),
+                (1, Some((8, None))) => partial(BODY, 8, 15).insert_header("x-amz-version-id", "A"),
+                (2, Some((16, None))) => {
+                    partial(BODY, 16, 23).insert_header("x-amz-version-id", "B")
+                }
+                (3, Some((0, None))) => partial(BODY, 0, 23).insert_header("x-amz-version-id", "B"),
+                _ => ResponseTemplate::new(500),
+            }
+        })
+        .await;
+        let staged = fixture.stage_as(None, false).await.unwrap();
+        assert_eq!(
+            fixture.ranges().await,
+            ["bytes=0-", "bytes=8-", "bytes=16-", "bytes=0-"]
+        );
+        assert!(!fixture.marker.exists());
+        publish_body(&fixture, staged);
+    }
 
     /// A `200` with a valid length replaces whatever was there — on a
     /// fresh start and on a resume — and its length is the new total.
@@ -1892,15 +2002,38 @@ mod tests {
         ));
         assert_eq!(std::fs::read(part_path(&dest)).unwrap(), &BODY[..10]);
 
-        // Too many: the chunk that crosses the range end is not written.
+        // Too many: nothing of that response is kept.
         let dir = tempfile::tempdir().unwrap();
         let body = chunked(&[&BODY[..10], &BODY[10..], b"extra"]);
         let (result, dest) = stage_raw(dir.path(), vec![raw(&head, &body)]).await;
         let message = protocol_message(result.unwrap_err());
         assert!(message.contains("more data than it announced"), "{message}");
-        let part = std::fs::read(part_path(&dest)).unwrap();
-        assert!(part.len() < 24, "{}", part.len());
-        assert_eq!(part, &BODY[..part.len()]);
+        assert_eq!(std::fs::read(part_path(&dest)).unwrap(), b"");
+
+        // Too many on a resume: the partial is cut back to where the
+        // response started, so the next run cannot append to its bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Book.cenc");
+        let part = part_path(&dest);
+        std::fs::write(&part, &BODY[..12]).unwrap();
+        write_marker(
+            &version_marker_path(&part),
+            &Marker {
+                schema: MARKER_SCHEMA,
+                version_tag: "acr:1".into(),
+                file_version: Some("1".into()),
+                http_total: 24,
+                object_version_id: None,
+            },
+        )
+        .unwrap();
+        let head = format!("{HEAD_206}Content-Range: bytes 12-23/24\nTransfer-Encoding: chunked\n");
+        // The server claims the tail but sends the file from its start.
+        let body = chunked(&[&BODY[..6], &BODY[6..]]);
+        let (result, _) = stage_raw(dir.path(), vec![raw(&head, &body)]).await;
+        let message = protocol_message(result.unwrap_err());
+        assert!(message.contains("more data than it announced"), "{message}");
+        assert_eq!(std::fs::read(&part).unwrap(), &BODY[..12]);
     }
 
     /// `206` with `Content-Length`: it must agree with the range, and the
