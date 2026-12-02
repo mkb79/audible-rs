@@ -28,8 +28,8 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::expiry::Expiry;
 use super::{
-    CENC_USER_AGENT, DownloadError, DownloadOutcome, content_type_error, content_type_matches,
-    part_path, plain_http_client, progress_bar, redact_url, version_marker_path,
+    DownloadError, DownloadOutcome, content_request, content_type_error, content_type_matches,
+    part_path, progress_bar, redact_url, version_marker_path,
 };
 
 /// The CDN's object version header (S3 versioning behind CloudFront).
@@ -276,9 +276,7 @@ async fn send_range(
 ) -> Result<reqwest::Response, DownloadError> {
     transfer.expiry.check(transfer.url)?;
     tracing::debug!(range = %range, "requesting a media range");
-    Ok(plain_http_client()?
-        .get(transfer.url)
-        .header(reqwest::header::USER_AGENT, CENC_USER_AGENT)
+    Ok(content_request(transfer.url)?
         .header(RANGE, range)
         .send()
         .await?)

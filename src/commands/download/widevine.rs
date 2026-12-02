@@ -127,12 +127,7 @@ async fn remote_track_kid(content_url: &str, expiry: &Expiry) -> Result<[u8; 16]
     let limit = cenc::INIT_READ_LIMIT;
     expiry.check(content_url)?;
     // The signed token is a path segment of the URL — strip it from errors.
-    let mut response = crate::downloader::plain_http_client()?
-        .get(content_url)
-        .header(
-            reqwest::header::USER_AGENT,
-            crate::downloader::CENC_USER_AGENT,
-        )
+    let mut response = crate::downloader::content_request(content_url)?
         .header(reqwest::header::RANGE, format!("bytes=0-{}", limit - 1))
         .send()
         .await
@@ -491,12 +486,7 @@ async fn fetch_text(url: &str) -> Result<String> {
     // The signed token is a path segment of `url`, and `reqwest::Error`
     // prints its URL — strip it from every error before it can reach the
     // user-facing error chain.
-    let text = crate::downloader::plain_http_client()?
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            crate::downloader::CENC_USER_AGENT,
-        )
+    let text = crate::downloader::content_request(url)?
         .send()
         .await
         .map_err(reqwest::Error::without_url)?

@@ -181,6 +181,14 @@ pub fn plain_http_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
+/// A GET for the signed content host (MPD, CENC media, MP3 fallback): the
+/// plain, uncompressed client with the player User-Agent and no auth.
+pub(crate) fn content_request(url: &str) -> Result<reqwest::RequestBuilder, reqwest::Error> {
+    Ok(plain_http_client()?
+        .get(url)
+        .header(reqwest::header::USER_AGENT, CENC_USER_AGENT))
+}
+
 /// Downloads a signed CENC/DASH content URL to `dest`, with resume. Unlike
 /// [`download_to_file`] this uses a plain, **uncompressed** client with a player
 /// User-Agent and no auth: the signed CloudFront URL 403s on the API client's
@@ -206,12 +214,7 @@ pub async fn download_cenc_to_file(
         // The CENC host requires a ranged request even from zero
         // (`bytes=0-`) and 403s on the API client's Accept-Encoding, so
         // this path uses the plain client with the player User-Agent.
-        |offset| async move {
-            Ok(plain_http_client()?
-                .get(url)
-                .header(reqwest::header::USER_AGENT, CENC_USER_AGENT)
-                .header(RANGE, format!("bytes={offset}-")))
-        },
+        |offset| async move { Ok(content_request(url)?.header(RANGE, format!("bytes={offset}-"))) },
     )
     .await
 }
