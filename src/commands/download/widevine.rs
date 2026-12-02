@@ -158,10 +158,10 @@ async fn remote_track_kid(content_url: &str) -> Result<[u8; 16]> {
 ///
 /// The sidecar is checked before every use — also under `--force`: a valid
 /// one for the track's key id is reused (no `drmlicense` call); a missing,
-/// damaged or wrong one is replaced by the matching license key. While a
-/// complete local file with a **different** key id exists, the sidecar on
-/// disk is left alone until the transfer has replaced that file — a failed
-/// transfer must not orphan a working file/key pair.
+/// damaged or wrong one is replaced by the matching license key. A fresh
+/// key stays in memory until the file on disk has been checked against it:
+/// the sidecar is never written for a file it does not fit, and a failed
+/// transfer never orphans a working file/key pair.
 ///
 /// `fetch_license_keys` is called at most once, and only when the sidecar
 /// cannot serve the track.
@@ -195,11 +195,7 @@ where
             let key = select_key(fetch_license_keys().await?, &track_kid)?;
             // A sidecar that fits the local file stays usable for it.
             let previous = sidecar.filter(|sidecar| local_kid == Some(sidecar.kid));
-            let defer = local_kid.is_some_and(|kid| kid != track_kid);
-            if !defer {
-                write_wvkey(wvkey_path, &key)?;
-            }
-            (key, previous, defer)
+            (key, previous, true)
         }
     };
 
@@ -226,7 +222,11 @@ where
             write_wvkey(wvkey_path, &key)?;
         }
         key
-    } else if let Some(previous) = previous.filter(|previous| previous.kid == file_kid) {
+    } else if let Some(previous) = previous.filter(|previous| {
+        // Only for a file the download left untouched — never for bytes
+        // that were transferred in this run.
+        matches!(outcome, DownloadOutcome::AlreadyComplete) && previous.kid == file_kid
+    }) {
         // The download kept the existing file, and its sidecar still fits.
         previous
     } else {
@@ -735,6 +735,27 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("different key id"), "{error}");
+        // No sidecar is written for a file it does not fit.
+        assert!(!scenario.wvkey_path.exists());
+    }
+
+    /// The bounded read of the content file's head must not leak the
+    /// signed URL either.
+    #[tokio::test]
+    async fn remote_track_kid_errors_never_carry_the_signed_url() {
+        let token = path_token();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let error = remote_track_kid(&format!("{}/{token}/book.mp4?ss_sec=20", server.uri()))
+            .await
+            .unwrap_err();
+        let chain = format!("{error:#} / {error:?}");
+        assert!(chain.contains("403"), "{chain}");
+        assert!(!chain.contains(&token), "{chain}");
+        assert!(!chain.contains("ss_sec"), "{chain}");
     }
 
     /// A matching sidecar is reused: no license request.
@@ -805,12 +826,15 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(500))
             .mount(&scenario.server)
             .await;
-        assert!(
-            scenario
-                .run(Some(KID_B), true, two_key_license())
-                .await
-                .is_err()
-        );
+        let error = scenario
+            .run(Some(KID_B), true, two_key_license())
+            .await
+            .err()
+            .unwrap();
+        // The failure is the transfer's, not an earlier step's.
+        assert!(error.to_string().contains("500"), "{error}");
+        assert_eq!(scenario.license_calls(), 1);
+        assert_eq!(scenario.media_requests().await, 1);
         assert_eq!(std::fs::read(&scenario.enc_path).unwrap(), old_media);
         assert_eq!(std::fs::read(&scenario.wvkey_path).unwrap(), old_sidecar);
         scenario.assert_no_tmp_files();
@@ -854,10 +878,11 @@ mod tests {
         let stored = read_wvkey(&scenario.wvkey_path).unwrap();
         assert_eq!((stored.kid, stored.key[0]), (KID_A, 0x0A));
 
-        // Without a fitting sidecar there is no key for that file.
+        // Without a fitting sidecar there is no key for that file (the
+        // license here offers only the current track's key).
         std::fs::remove_file(&scenario.wvkey_path).unwrap();
         let error = scenario
-            .run(Some(KID_B), false, two_key_license())
+            .run(Some(KID_B), false, vec![key(KID_B, 0x0B)])
             .await
             .err()
             .unwrap();

@@ -158,9 +158,14 @@ pub fn track_kid(prefix: &[u8]) -> Result<[u8; 16], CencError> {
         let Some(stsd) = descend(mdia, &[b"minf", b"stbl", b"stsd"])? else {
             continue;
         };
-        // stsd: version/flags (4) + entry_count (4), then the sample entries.
+        // stsd: version/flags (4) + entry_count (4), then that many sample
+        // entries — bytes after them are not entries.
+        let entry_count = stsd
+            .get(4..8)
+            .map(|count| u32::from_be_bytes(count.try_into().expect("4 bytes")))
+            .ok_or(CencError::Malformed)?;
         let entries = stsd.get(8..).ok_or(CencError::Malformed)?;
-        for entry in boxes(entries) {
+        for entry in boxes(entries).take(entry_count as usize) {
             let entry = entry?;
             let Some(kid) = sample_entry_kid(entry.payload)? else {
                 continue;
@@ -178,27 +183,47 @@ pub fn track_kid(prefix: &[u8]) -> Result<[u8; 16], CencError> {
 fn sample_entry_kid(entry: &[u8]) -> Result<Option<[u8; 16]>, CencError> {
     // AudioSampleEntry: reserved (6) + data_reference_index (2) + version (2)
     // + revision (2) + vendor (4) + channels (2) + sample size (2) +
-    // pre_defined (2) + reserved (2) + sample rate (4) = 28 bytes; the
-    // QuickTime-style versions 1 and 2 append 16 / 36 more.
+    // pre_defined (2) + reserved (2) + sample rate (4) = 28 bytes, then the
+    // child boxes. Two families disagree on what a non-zero version adds:
+    // ISO `AudioSampleEntryV1` adds nothing, QuickTime adds 16 bytes
+    // (version 1) or 36 bytes (version 2). Every offset at which the rest
+    // forms a clean box sequence is a candidate; the one that shows a
+    // `sinf` box is the real one (a wrong offset can land on inner boxes
+    // by coincidence, but then finds no `sinf` at its top level).
     let version = entry
         .get(8..10)
         .map(|v| u16::from_be_bytes([v[0], v[1]]))
         .ok_or(CencError::Malformed)?;
-    let fixed = match version {
-        0 => 28,
-        1 => 28 + 16,
-        2 => 28 + 36,
+    let offsets: &[usize] = match version {
+        0 => &[28],
+        1 => &[28, 28 + 16],
+        2 => &[28, 28 + 36],
         _ => return Err(CencError::Malformed),
     };
-    let children = entry.get(fixed..).ok_or(CencError::Malformed)?;
-    let Some(tenc) = descend(children, &[b"sinf", b"schi", b"tenc"])? else {
+    let mut clean = false;
+    let mut tenc = None;
+    for children in offsets.iter().filter_map(|offset| entry.get(*offset..)) {
+        if children.is_empty() || !boxes(children).all(|item| item.is_ok()) {
+            continue;
+        }
+        clean = true;
+        if let Some(found) = descend(children, &[b"sinf", b"schi", b"tenc"])? {
+            tenc = Some(found);
+            break;
+        }
+    }
+    if !clean {
+        return Err(CencError::Malformed);
+    }
+    let Some(tenc) = tenc else {
         return Ok(None);
     };
     // tenc: version/flags (4) + reserved (1) + reserved or pattern (1) +
     // default_isProtected (1) + default_Per_Sample_IV_Size (1) +
     // default_KID (16).
+    let is_protected = *tenc.get(6).ok_or(CencError::Malformed)? != 0;
     let kid = tenc.get(8..24).ok_or(CencError::Malformed)?;
-    Ok(Some(kid.try_into().expect("16 bytes")))
+    Ok(is_protected.then(|| kid.try_into().expect("16 bytes")))
 }
 
 /// Reads the track key id from the head of a local CENC file.
@@ -223,17 +248,26 @@ pub(crate) mod fixtures {
         out
     }
 
-    fn tenc(kid: [u8; 16]) -> Vec<u8> {
-        let mut payload = vec![0, 0, 0, 0, 0, 0, 1, 8];
+    fn tenc(kid: [u8; 16], protected: bool) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0, 0, 0, u8::from(protected), 8];
         payload.extend_from_slice(&kid);
         boxed(b"tenc", &payload)
     }
 
+    /// An `enca` audio sample entry with the given entry `version`, `extra`
+    /// bytes between the fixed fields and the child boxes, and a `tenc`
+    /// for `kid`.
+    pub(crate) fn enca_with(version: u16, extra: usize, kid: [u8; 16], protected: bool) -> Vec<u8> {
+        let mut payload = vec![0u8; 28 + extra];
+        payload[8..10].copy_from_slice(&version.to_be_bytes());
+        payload.extend(boxed(b"esds", &[0u8; 12]));
+        payload.extend(boxed(b"sinf", &boxed(b"schi", &tenc(kid, protected))));
+        boxed(b"enca", &payload)
+    }
+
     /// A protected (`enca`) audio sample entry carrying `kid`.
     pub(crate) fn enca(kid: [u8; 16]) -> Vec<u8> {
-        let mut payload = vec![0u8; 28];
-        payload.extend(boxed(b"sinf", &boxed(b"schi", &tenc(kid))));
-        boxed(b"enca", &payload)
+        enca_with(0, 0, kid, true)
     }
 
     /// A `trak` with the given handler type and sample entries.
@@ -305,6 +339,48 @@ mod tests {
             track_kid(&init_segment(&[trak(b"soun", &[mp4a])])),
             Err(CencError::NoProtectedTrack)
         );
+    }
+
+    /// ISO and QuickTime disagree on the layout of versioned audio entries;
+    /// the key id is found in all of them.
+    #[test]
+    fn versioned_audio_sample_entries() {
+        for (version, extra) in [(0, 0), (1, 0), (1, 16), (2, 36), (2, 0)] {
+            let file = init_segment(&[trak(b"soun", &[enca_with(version, extra, KID_A, true)])]);
+            assert_eq!(
+                track_kid(&file),
+                Ok(KID_A),
+                "version {version}, extra {extra}"
+            );
+        }
+        // An unknown version, or children that never line up.
+        let file = init_segment(&[trak(b"soun", &[enca_with(3, 0, KID_A, true)])]);
+        assert_eq!(track_kid(&file), Err(CencError::Malformed));
+        let file = init_segment(&[trak(b"soun", &[enca_with(1, 7, KID_A, true)])]);
+        assert_eq!(track_kid(&file), Err(CencError::Malformed));
+    }
+
+    /// A `tenc` that declares the track clear by default names no key the
+    /// track needs.
+    #[test]
+    fn unprotected_tenc_is_no_key() {
+        let clear = enca_with(0, 0, KID_B, false);
+        let file = init_segment(&[trak(b"soun", &[clear.clone(), enca(KID_A)])]);
+        assert_eq!(track_kid(&file), Ok(KID_A));
+        let file = init_segment(&[trak(b"soun", &[clear])]);
+        assert_eq!(track_kid(&file), Err(CencError::NoProtectedTrack));
+    }
+
+    /// Only `entry_count` entries are sample entries.
+    #[test]
+    fn bytes_after_the_declared_entries_are_ignored() {
+        let mut file = init_segment(&[trak(b"soun", &[enca(KID_A), enca(KID_B)])]);
+        // Lower the stsd entry count from 2 to 1.
+        let stsd = file.windows(4).position(|w| w == b"stsd").unwrap();
+        file[stsd + 8..stsd + 12].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(track_kid(&file), Ok(KID_A));
+        file[stsd + 8..stsd + 12].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(track_kid(&file), Err(CencError::NoProtectedTrack));
     }
 
     #[test]

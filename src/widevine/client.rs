@@ -192,8 +192,14 @@ impl Cdm {
                 .map_err(|_| ClientError::Decrypt)?
                 .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
                 .map_err(|_| ClientError::Decrypt)?;
+            // A CENC key id is exactly 16 bytes. Anything else cannot be
+            // the id of a track — padding or truncating it could make it
+            // collide with one.
+            let Ok(kid) = <[u8; 16]>::try_from(container.id.as_deref().unwrap_or_default()) else {
+                continue;
+            };
             keys.push(ContentKey {
-                kid: kid_16(container.id.as_deref().unwrap_or_default()),
+                kid,
                 key: Zeroizing::new(plain),
             });
         }
@@ -220,12 +226,4 @@ fn cmac(session_key: &[u8], context: &[u8], counter: u8) -> Result<Vec<u8>, Clie
     mac.update(&[counter]);
     mac.update(context);
     Ok(mac.finalize().into_bytes().to_vec())
-}
-
-/// Normalises a key id to 16 bytes (right-pad / truncate).
-fn kid_16(id: &[u8]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let n = id.len().min(16);
-    out[..n].copy_from_slice(&id[..n]);
-    out
 }
