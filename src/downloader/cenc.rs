@@ -1072,7 +1072,8 @@ mod tests {
 
     /// A destination in a temp dir plus a mock CDN.
     struct Fixture {
-        dir: tempfile::TempDir,
+        /// Held for its drop: the directory lives as long as the fixture.
+        _dir: tempfile::TempDir,
         server: MockServer,
         dest: PathBuf,
         part: PathBuf,
@@ -1091,7 +1092,7 @@ mod tests {
             let part = part_path(&dest);
             let marker = version_marker_path(&part);
             Self {
-                dir,
+                _dir: dir,
                 server,
                 dest,
                 part,
@@ -1519,7 +1520,7 @@ mod tests {
         let before = std::fs::read(&fixture.marker).unwrap();
         // A read-only directory: the atomic writer cannot create its temp
         // file, while the existing partial stays writable.
-        let dir = fixture.dir.path();
+        let dir = fixture.dest.parent().unwrap();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let writable = std::fs::File::create(dir.join("probe")).is_ok();
         let result = fixture.stage().await;
