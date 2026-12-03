@@ -54,6 +54,11 @@ recipe below stores the passphrase once, then points the account at it.
 opens the auth file before saving anything, so an incorrect command fails
 immediately rather than locking the account.
 
+Without a terminal — cron, a systemd unit — the command has 60 seconds to
+print the passphrase; after that the run fails instead of waiting forever.
+At a terminal there is no limit, so the command can ask you for something,
+and Ctrl-C ends one that hangs.
+
 Throughout the recipes, `<account>` is the audible-rs account name; it
 selects the account via `-a`. The Keychain and `secret-tool` recipes also
 use it as the key of the entry, so several accounts keep separate
