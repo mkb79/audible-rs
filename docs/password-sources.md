@@ -24,6 +24,10 @@ audible account password source <prompt|env|command|file>   # selected account
 audible account password source <prompt|env|command|file> -a <account>
 ```
 
+Without a terminal — cron, a systemd unit — a `prompt` account cannot be
+asked for its passphrase, and the run fails with `account "<name>" is
+locked`. `env`, `command` and `file` are the sources for that case.
+
 ## Environment variables
 
 `AUDIBLE_AUTH_PASSWORD_<NAME>` is checked first, then
@@ -42,17 +46,19 @@ accept the variables as a non-interactive fallback on a `prompt` account.
 
 `command` mode is the general-purpose hook: any command that prints a
 secret to stdout is accepted, which covers the mainstream secret stores
-without audible-rs integrating with them individually. Each recipe below
-stores the passphrase once, then points the account at it.
+without audible-rs integrating with them individually. The command runs
+through the shell: `sh -c` on Linux and macOS, `cmd /C` on Windows. Each
+recipe below stores the passphrase once, then points the account at it.
 
 `audible account password source command` verifies that the command
 opens the auth file before saving anything, so an incorrect command fails
 immediately rather than locking the account.
 
-Throughout the recipes, `<account>` is the audible-rs account name. It
-selects the account via `-a`, and is reused as the secret store's own key
-so that several accounts can keep separate entries; the store does not
-require that they match.
+Throughout the recipes, `<account>` is the audible-rs account name; it
+selects the account via `-a`. The Keychain and `secret-tool` recipes also
+use it as the key of the entry, so several accounts keep separate
+entries. The other recipes use one entry called `audible-rs`; with
+several accounts, give each its own entry name.
 
 ### macOS — Keychain
 
@@ -91,49 +97,44 @@ audible account password source command -a <account> \
   --command 'pass show audible-rs | head -n1'
 ```
 
-### Windows — PowerShell SecretManagement
-
-The `SecretManagement` and `SecretStore` modules are Microsoft-maintained.
-`SecretStore` keeps its own encrypted vault; adding the
-`SecretManagement.Windows.CredMan` extension targets Credential Manager
-instead:
-
-```powershell
-Install-Module Microsoft.PowerShell.SecretManagement, Microsoft.PowerShell.SecretStore -Scope CurrentUser
-Set-Secret -Name audible-rs -Secret (Read-Host -AsSecureString)
-audible account password source command -a <account> `
-  --command 'pwsh -NoProfile -Command "Get-Secret -Name audible-rs -AsPlainText"'
-```
-
-Credential Manager has no built-in command that reads a stored password
-back — `cmdkey` writes but cannot retrieve — which is why the modules
-above are the route to it.
-
 ### Windows — DPAPI
 
-This needs no additional modules. `ConvertFrom-SecureString` encrypts to
-the current Windows user, so only that user can read the file back.
-`-AsPlainText` on `ConvertFrom-SecureString` requires PowerShell 7 or
-later:
+On Windows the command runs through `cmd /C`, which sets two rules for
+whatever goes into `--command`: write a pipe as `^|`, and use no double
+quotes — they do not reach the called program intact.
+
+Windows has no built-in command that reads a password back from
+Credential Manager (`cmdkey` stores, but cannot retrieve), so this recipe
+uses DPAPI, which needs no additional modules. `ConvertFrom-SecureString`
+encrypts to the current Windows user, so only that user can read the file
+back. Reading it back as plain text needs PowerShell 7 or later (`pwsh`).
+Run both commands in PowerShell:
 
 ```powershell
 Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content "$env:APPDATA\audible\pass.dpapi"
-# then, as the password_command:
-pwsh -NoProfile -Command "Get-Content $env:APPDATA\audible\pass.dpapi | ConvertTo-SecureString | ConvertFrom-SecureString -AsPlainText"
+audible account password source command -a <account> `
+  --command 'pwsh -NoProfile -Command Get-Content $env:APPDATA\audible\pass.dpapi ^| ConvertTo-SecureString ^| ConvertFrom-SecureString -AsPlainText'
 ```
+
+The single quotes keep `$env:APPDATA` as it is; `pwsh` resolves it on
+each run.
+
+This recipe follows the documentation of the commands it uses; it has
+not been run on a Windows machine yet. If it needs a correction, please
+open an issue.
 
 ### Any platform — 1Password CLI
 
 [`op`](https://developer.1password.com/docs/cli/) supports desktop-app
 integration for Touch ID and Windows Hello unlock. The following assumes
-the password has been stored in an item called `audible-rs` in the `Private`
-vault.
+the password is stored in an item called `audible-rs` in the built-in
+vault. Individual and family accounts call that vault `Personal`;
+business accounts use another name for it:
 
 ```bash
 audible account password source command -a <account> \
-  --command 'op read "op://Private/audible-rs/password"'
+  --command 'op read op://Personal/audible-rs/password'
 ```
 
-Bitwarden (`bw get password audible-rs`, which needs `BW_SESSION`) and
-KeePassXC (`keepassxc-cli show -a Password -q vault.kdbx audible-rs`)
-follow the same pattern.
+Bitwarden follows the same pattern (`bw get password audible-rs`, which
+needs `BW_SESSION`).

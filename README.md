@@ -329,7 +329,7 @@ audible account password source <prompt|env|command|file>
 `command` mode is what connects audible-rs to a secret store.
 [docs/password-sources.md](docs/password-sources.md) covers all four
 sources and has ready-made recipes for the macOS Keychain, `secret-tool`,
-`pass`, PowerShell SecretManagement, DPAPI and the 1Password CLI.
+`pass`, DPAPI on Windows and the 1Password CLI.
 
 ## Security
 
