@@ -262,6 +262,7 @@ mod tests {
                 default_marketplaces: vec!["de".into()],
                 default_settings: None,
                 widevine_cdm: None,
+                fairplay_helper: None,
             },
         );
         config.settings.insert(
@@ -315,6 +316,7 @@ mod tests {
                 default_marketplaces: vec!["de".into()],
                 default_settings: None,
                 widevine_cdm: None,
+                fairplay_helper: None,
             },
         );
         let error = account_name(None, None, &config).unwrap_err();

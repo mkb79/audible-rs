@@ -591,7 +591,7 @@ async fn run_password_command_within(
 
 /// The shell call that runs `command`.
 #[cfg(not(windows))]
-fn shell(command: &str) -> tokio::process::Command {
+pub(crate) fn shell(command: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(command);
     cmd
@@ -607,7 +607,7 @@ fn shell(command: &str) -> tokio::process::Command {
 /// quotes of its own. With `/S`, `cmd` removes exactly that pair — the first
 /// and the last quote of the line — and runs what is in between as written.
 #[cfg(windows)]
-fn shell(command: &str) -> tokio::process::Command {
+pub(crate) fn shell(command: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("cmd");
     cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
     cmd
@@ -623,7 +623,7 @@ fn shell(command: &str) -> tokio::process::Command {
 /// pipes close. Best effort: if `taskkill` cannot be run, the wait is as long
 /// as it was.
 #[cfg(windows)]
-async fn end_process_tree(pid: Option<u32>) {
+pub(crate) async fn end_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else { return };
     let _ = tokio::process::Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
@@ -658,6 +658,7 @@ mod password_tests {
             default_marketplaces: vec!["de".into()],
             default_settings: None,
             widevine_cdm: None,
+            fairplay_helper: None,
         }
     }
 

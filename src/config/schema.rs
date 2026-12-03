@@ -124,6 +124,11 @@ pub struct Account {
     /// paths resolve against the config dir.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widevine_cdm: Option<PathBuf>,
+    /// Command that runs the account's external FairPlay licensing helper, for
+    /// the FairPlay download path. Run through the shell with a mode argument
+    /// appended, like `password_command`. Set by `account fairplay set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairplay_helper: Option<String>,
 }
 
 /// `[settings.<name>]` — a reusable bundle of per-value options, bound to
@@ -577,6 +582,7 @@ mod tests {
                 default_marketplaces: vec!["de".into()],
                 default_settings: None,
                 widevine_cdm: None,
+                fairplay_helper: None,
             },
         );
         let err = config.validate().unwrap_err().to_string();

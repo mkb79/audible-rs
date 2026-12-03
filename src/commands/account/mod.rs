@@ -33,7 +33,7 @@ use manage::{
 };
 use material::{
     activation_bytes, cookies_refresh, cookies_remove, cookies_status, parse_activation_method,
-    token_refresh, token_remove, token_status, widevine_fetch, widevine_set,
+    fairplay_set, token_refresh, token_remove, token_status, widevine_fetch, widevine_set,
 };
 use password::{password_remove, password_set, password_source};
 use status::status;
@@ -408,6 +408,30 @@ impl super::Command for AccountCommand {
                             ),
                     ),
             )
+            .subcommand(
+                clap::Command::new("fairplay")
+                    .about(
+                        "Manage the account's FairPlay licensing helper for the \
+                         FairPlay download path (`audible download --fairplay`; \
+                         needs an iPhone-registered account)",
+                    )
+                    .subcommand_required(true)
+                    .arg_required_else_help(true)
+                    .subcommand(
+                        clap::Command::new("set")
+                            .about("Record the command that runs the FairPlay licensing helper")
+                            .arg(
+                                clap::Arg::new("command")
+                                    .required(true)
+                                    .value_name("COMMAND")
+                                    .help(
+                                        "Command that runs the FairPlay licensing helper, run \
+                                         through the shell with a mode argument appended (like \
+                                         password_command)",
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     async fn run(&self, ctx: &Ctx, matches: &clap::ArgMatches) -> Result<()> {
@@ -484,6 +508,12 @@ impl super::Command for AccountCommand {
                 }
                 Some(("set", s)) => {
                     widevine_set(ctx, s.get_one::<String>("path").expect("required")).await
+                }
+                _ => unreachable!("subcommand required"),
+            },
+            Some(("fairplay", sub)) => match sub.subcommand() {
+                Some(("set", s)) => {
+                    fairplay_set(ctx, s.get_one::<String>("command").expect("required")).await
                 }
                 _ => unreachable!("subcommand required"),
             },
@@ -820,3 +850,7 @@ pub(super) fn prompt_new_password() -> Result<SecretString> {
 
 /// The Android device type — Widevine is only granted to it (AUD-56).
 const ANDROID_DEVICE_TYPE: &str = "A10KISP2GWF0E4";
+
+/// The iPhone device type — FairPlay licenses are only granted to an Apple
+/// device, the Apple-DRM counterpart to Widevine's Android requirement.
+const IPHONE_DEVICE_TYPE: &str = "A2CZJZGLK2JJVM";
