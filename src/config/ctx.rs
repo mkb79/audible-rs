@@ -500,34 +500,37 @@ pub(crate) async fn stored_password(
     }
 }
 
-/// How long a `password_command` may take before it is killed.
+/// How long a `password_command` may take when nobody is at a terminal.
 ///
-/// The bound has to survive a *legitimate* interactive unlock — a Touch ID
-/// tap, a Keychain "Allow" click, an `op` re-prompt — so it is deliberately
-/// generous; a few seconds would break exactly the keychain/password-manager
-/// setups `command` mode exists for. What it rules out is the hang: `op read`
-/// while signed out, or a keychain ACL prompt with no GUI session to draw it,
-/// would otherwise block the CLI forever with no output.
+/// The bound applies only where no terminal is attached — cron, a systemd
+/// unit. A command that never returns there (`op read` while signed out, a
+/// keychain prompt with no GUI session to draw it) would block the run
+/// forever, with no output and nobody to cancel it.
+///
+/// At a terminal the command may take as long as it needs. It may be asking
+/// the user for something — a passphrase on `/dev/tty`, a Touch ID tap — and
+/// giving up on it mid-prompt leaves it behind on the terminal, still reading
+/// what the user types. A real hang ends with Ctrl-C there.
 const PASSWORD_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Runs `command` through the shell and returns its stdout as the passphrase
 /// (one trailing newline stripped). Never surfaces stdout in errors.
 ///
-/// Gives up after [`PASSWORD_COMMAND_TIMEOUT`] and kills the child. This uses
-/// `tokio::process` rather than `spawn_blocking` deliberately: a blocking task
-/// cannot be cancelled, so a timeout wrapped around one would return control
-/// while leaking both a blocking thread and an orphaned child for the rest of
-/// the process's life. `kill_on_drop` reaps the shell when the future below is
-/// dropped on timeout.
+/// Without a terminal on stdin or stderr the command gets
+/// [`PASSWORD_COMMAND_TIMEOUT`]; see there for why only then.
 pub(crate) async fn run_password_command(command: &str) -> Result<SecretString> {
-    run_password_command_within(command, PASSWORD_COMMAND_TIMEOUT).await
+    use std::io::IsTerminal as _;
+    let at_a_terminal = std::io::stdin().is_terminal() || std::io::stderr().is_terminal();
+    let bound = (!at_a_terminal).then_some(PASSWORD_COMMAND_TIMEOUT);
+    run_password_command_within(command, bound).await
 }
 
-/// [`run_password_command`] with an explicit bound, so the timeout path is
-/// testable without waiting [`PASSWORD_COMMAND_TIMEOUT`] out.
+/// [`run_password_command`] with the bound spelled out (`None`: wait as long
+/// as the command takes), so both paths are testable without a terminal and
+/// without waiting [`PASSWORD_COMMAND_TIMEOUT`] out.
 async fn run_password_command_within(
     command: &str,
-    timeout: std::time::Duration,
+    bound: Option<std::time::Duration>,
 ) -> Result<SecretString> {
     let mut cmd = if cfg!(windows) {
         let mut cmd = tokio::process::Command::new("cmd");
@@ -538,23 +541,26 @@ async fn run_password_command_within(
         cmd.arg("-c").arg(command);
         cmd
     };
-    // stdin stays inherited: a command that prompts on the terminal must
-    // still be able to. stdout/stderr must be piped explicitly — unlike
-    // `std::process::Command::output`, `spawn` does not do it for us, and
-    // `kill_on_drop` needs them owned.
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    // No stdin, as it has always been: the command must not take what is
+    // piped into `audible` itself (`api --body -`). `kill_on_drop` ends the
+    // shell when the wait is given up; a command the shell started may
+    // outlive it, but it no longer blocks the run. That is why the wait is a
+    // `tokio::process` future and not a blocking task: a blocking task cannot
+    // be dropped, so a timeout around one would leak its thread as well.
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
 
-    let child = cmd.spawn().context("could not run password_command")?;
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(result) => result.context("could not run password_command")?,
-        Err(_) => bail!(
-            "password_command did not produce a passphrase within {}s and was killed \
-             — if it waits on a prompt, make sure it can reach one non-interactively",
-            timeout.as_secs()
-        ),
-    };
+    let output = match bound {
+        Some(bound) => match tokio::time::timeout(bound, cmd.output()).await {
+            Ok(output) => output,
+            Err(_) => bail!(
+                "password_command did not produce a passphrase within {}s; gave up waiting \
+                 — unlock the secret store first, or make the command non-interactive",
+                bound.as_secs()
+            ),
+        },
+        None => cmd.output().await,
+    }
+    .context("could not run password_command")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -646,27 +652,39 @@ mod password_tests {
     }
 
     #[tokio::test]
-    async fn command_that_hangs_is_killed_and_reported() {
+    async fn command_that_hangs_is_given_up_on_and_reported() {
         // A command that never exits on its own; the bound is short so the
         // test is fast, but it is the same code path as the 60s default.
+        // `exec` turns the shell into `sleep`, so giving up kills it and the
+        // test leaves no process behind.
         #[cfg(unix)]
-        let command = "sleep 60";
+        let command = "exec sleep 60";
         // `timeout` refuses to run without a console to read from, which CI
         // runners don't have; `ping` blocks for the same duration without
         // needing one.
         #[cfg(windows)]
         let command = "ping -n 61 127.0.0.1 > NUL";
-        let err = run_password_command_within(command, std::time::Duration::from_millis(250))
+        let bound = std::time::Duration::from_millis(250);
+        let err = run_password_command_within(command, Some(bound))
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("did not produce a passphrase"), "{err}");
-        assert!(err.contains("was killed"), "{err}");
+        assert!(err.contains("gave up waiting"), "{err}");
     }
 
     #[tokio::test]
     async fn a_command_well_inside_the_bound_still_succeeds() {
-        let got = run_password_command_within("echo hunter2", std::time::Duration::from_secs(30))
+        let bound = std::time::Duration::from_secs(30);
+        let got = run_password_command_within("echo hunter2", Some(bound))
+            .await
+            .unwrap();
+        assert_eq!(got.expose_secret(), "hunter2");
+    }
+
+    #[tokio::test]
+    async fn a_command_without_a_bound_runs_the_same() {
+        let got = run_password_command_within("echo hunter2", None)
             .await
             .unwrap();
         assert_eq!(got.expose_secret(), "hunter2");
