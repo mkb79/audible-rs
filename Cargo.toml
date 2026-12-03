@@ -57,7 +57,7 @@ secrecy = { version = "0.10", features = ["serde"] }
 zeroize = "1.8"
 
 # Auth helpers
-scraper = "0.27"
+scraper = "0.29"
 
 # Config & serialization
 serde = { version = "1.0", features = ["derive"] }
