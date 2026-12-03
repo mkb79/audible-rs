@@ -98,10 +98,10 @@ fn clear_if_set(content: &str, key: &str) -> Result<String, crate::config::Confi
     }
 }
 
-/// `account password source <NAME> <MODE>`: choose where the auth-file
-/// passphrase comes from. `file` writes the current passphrase into the
-/// passwords file (requires an encrypted auth file); switching away removes
-/// the entry.
+/// `account password source <MODE>` (the account comes from `-a`): choose
+/// where the auth-file passphrase comes from. `file` writes the current
+/// passphrase into the passwords file (requires an encrypted auth file);
+/// switching away removes the entry.
 pub(super) async fn password_source(
     ctx: &Ctx,
     name: &str,
@@ -208,9 +208,11 @@ async fn current_passphrase(
     use crate::auth::Authenticator;
 
     // Non-interactive first: the account's configured source, else the env
-    // fallback the other maintenance commands honor.
+    // fallback the other maintenance commands honor. A `file` account whose
+    // entry is missing has nothing stored: that is the state this command
+    // repairs, so it goes on to the fallbacks like a `prompt` account.
     let candidate =
-        match crate::config::ctx::resolve_password(ctx.config_dir(), name, account).await? {
+        match crate::config::ctx::stored_password(ctx.config_dir(), name, account).await? {
             Some(pass) => Some(pass),
             None => env_current_password(name),
         };
@@ -229,7 +231,7 @@ async fn current_passphrase(
     match Authenticator::load_file(auth_path, None).await {
         Ok(_) => bail!(
             "auth file of {name:?} is unencrypted — encrypt it first with \
-             `account password set {name}` before using password_source = file"
+             `audible account password set -a {name}` before using password_source = file"
         ),
         Err(error) if crate::commands::password_required(&error) => {
             let term = console::Term::stderr();
