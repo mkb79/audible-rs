@@ -532,15 +532,7 @@ async fn run_password_command_within(
     command: &str,
     bound: Option<std::time::Duration>,
 ) -> Result<SecretString> {
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = tokio::process::Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
-    } else {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(command);
-        cmd
-    };
+    let mut cmd = shell(command);
     // No stdin, as it has always been: the command must not take what is
     // piped into `audible` itself (`api --body -`). `kill_on_drop` ends the
     // shell when the wait is given up; a command the shell started may
@@ -580,6 +572,30 @@ async fn run_password_command_within(
         }
     }
     Ok(SecretString::from(pass))
+}
+
+/// The shell call that runs `command`.
+#[cfg(not(windows))]
+fn shell(command: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(command);
+    cmd
+}
+
+/// The shell call that runs `command`.
+///
+/// `cmd` does not take its command the way other programs take an argument:
+/// it reads the rest of its command line as it stands. `arg` escapes every
+/// double quote of `command` as `\"`, an escape `cmd` does not know and
+/// passes on, so the called program got the quotes as part of its arguments
+/// (AUD-338). The command is appended unescaped instead, inside one pair of
+/// quotes of its own. With `/S`, `cmd` removes exactly that pair — the first
+/// and the last quote of the line — and runs what is in between as written.
+#[cfg(windows)]
+fn shell(command: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("cmd");
+    cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
+    cmd
 }
 
 fn password_required(error: &AuthError) -> bool {
@@ -627,6 +643,32 @@ mod password_tests {
             .unwrap()
             .unwrap();
         assert_eq!(got.expose_secret(), "hunter2");
+    }
+
+    /// `cmd` gets the command as it is written: its own `echo` prints the
+    /// quotes it was given and nothing else (AUD-338).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn command_reaches_cmd_with_its_double_quotes_as_written() {
+        let got = run_password_command(r#"echo "a b""#).await.unwrap();
+        assert_eq!(got.expose_secret(), r#""a b""#);
+    }
+
+    /// The shape of a real command on Windows: a quoted program path with a
+    /// space in it and a quoted argument. The program gets the argument
+    /// without the quotes (AUD-338).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quoted_program_path_and_quoted_argument_reach_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool_dir = dir.path().join("with space");
+        std::fs::create_dir(&tool_dir).unwrap();
+        let tool = tool_dir.join("tool.cmd");
+        // `%~1` is the first argument with its surrounding quotes removed.
+        std::fs::write(&tool, "@echo %~1\r\n").unwrap();
+        let command = format!(r#""{}" "a b""#, tool.display());
+        let got = run_password_command(&command).await.unwrap();
+        assert_eq!(got.expose_secret(), "a b");
     }
 
     #[tokio::test]

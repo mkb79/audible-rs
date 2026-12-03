@@ -104,9 +104,9 @@ audible account password source command -a <account> \
 
 ### Windows — DPAPI
 
-On Windows the command runs through `cmd /C`, which sets two rules for
-whatever goes into `--command`: write a pipe as `^|`, and use no double
-quotes — they do not reach the called program intact.
+On Windows the command runs through `cmd /C`, which sets one rule for
+whatever goes into `--command`: write a pipe as `^|` when it is meant for
+the called program and not for `cmd`.
 
 Windows has no built-in command that reads a password back from
 Credential Manager (`cmdkey` stores, but cannot retrieve), so this recipe
