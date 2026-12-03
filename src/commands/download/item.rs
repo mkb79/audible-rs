@@ -39,10 +39,14 @@ pub(super) struct DownloadPlan<'a> {
     pub(super) codec_xhe: bool,
     /// Request Dolby Atmos on the Widevine path (guarded by the CDM's L1 level).
     pub(super) spatial: bool,
+    /// Force the FairPlay path (`--fairplay`); never an automatic fallback.
+    pub(super) fairplay: bool,
     /// Catalog documents for titles the library does not hold (AUD-197).
     pub(super) external: &'a super::ExternalDocs,
     /// The account's loaded Widevine CDM (+ security level), if configured.
     pub(super) cdm: Option<&'a (crate::widevine::Cdm, u8)>,
+    /// The account's loaded FairPlay licensing helper, if configured.
+    pub(super) fp_bridge: Option<&'a super::fairplay::bridge::FairPlayBridge>,
     /// Where heavy (audio) transfers add their byte bar; `None` when no
     /// progress is shown (quiet / non-interactive).
     pub(super) mp: Option<&'a MultiProgress>,
@@ -123,7 +127,8 @@ pub(super) async fn download_one(
     // ignores the records entirely (the grab targets a different dir).
     // The audio request-kind candidates feed both the record-based skip
     // and the license-reuse lookup below.
-    let audio_candidates = request_kind::candidates(plan.widevine, plan.codec_xhe, plan.quality);
+    let audio_candidates =
+        request_kind::candidates(plan.fairplay, plan.widevine, plan.codec_xhe, plan.quality);
     // Set when a recorded Widevine original needs its key or file repaired
     // (issue #150): the audio target then stays and takes the Widevine path.
     let mut repair_widevine: Option<widevine::RecordedCenc> = None;
@@ -145,7 +150,10 @@ pub(super) async fn download_one(
     // downloadable aaxc asset (aaxc licenserequest → 000307/acr:null — e.g. an
     // AYCL/Plus title Audible now serves via Widevine only) falls back to it,
     // which is what makes the aaxc attempt below the detection for it.
-    let mut widevine_audio = plan.widevine || repair_widevine.is_some();
+    // `--fairplay` forces the FairPlay path for audio; it is mutually
+    // exclusive with `--widevine` and is never an automatic fallback.
+    let fairplay_audio = plan.fairplay;
+    let mut widevine_audio = !fairplay_audio && (plan.widevine || repair_widevine.is_some());
 
     // A license only ever serves the aaxc audio download: PDFs load from the
     // companion-file URL without one (AUD-103), chapters and covers come from
@@ -164,6 +172,7 @@ pub(super) async fn download_one(
     // Both uses sit above it; a third one below would silently read the other
     // answer.
     let wants_aaxc_audio = !widevine_audio
+        && !fairplay_audio
         && targets
             .iter()
             .any(|target| matches!(target, Artifact::Audio));
@@ -221,6 +230,31 @@ pub(super) async fn download_one(
     let mut audio_request_kind = String::new();
     for target in &targets {
         match target {
+            Artifact::Audio if fairplay_audio => {
+                let bridge = plan.fp_bridge.context(
+                    "`--fairplay` needs a configured FairPlay licensing helper — set one \
+                     with `account fairplay set <COMMAND>`",
+                )?;
+                // The grant's pdf_url is intentionally unused: PDFs load via
+                // the companion-file URL (as on the Widevine path).
+                let (paths, _pdf_url) = fairplay::download_audio_fairplay(
+                    ctx,
+                    client,
+                    plan.marketplace,
+                    asin,
+                    plan.quality,
+                    plan.spatial,
+                    plan.codec_xhe,
+                    bridge,
+                    plan.dir,
+                    &base,
+                    plan.force,
+                    plan.no_db_write,
+                    plan.mp,
+                )
+                .await?;
+                written.extend(paths);
+            }
             Artifact::Audio if widevine_audio => {
                 let (cdm, security_level) = plan.cdm.context(
                     "this title is streaming-only and needs a Widevine CDM — configure one \

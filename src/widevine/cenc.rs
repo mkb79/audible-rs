@@ -122,9 +122,19 @@ fn descend<'a>(mut data: &'a [u8], path: &[&[u8; 4]]) -> Result<Option<&'a [u8]>
     Ok(Some(data))
 }
 
-/// The key id of the protected audio track in `prefix` (the head of a CENC
-/// MP4, at least through its `moov` box).
-pub fn track_kid(prefix: &[u8]) -> Result<[u8; 16], CencError> {
+/// The key id and, for CBCS, the constant IV of the single protected audio
+/// track.
+struct TrackCrypto {
+    kid: [u8; 16],
+    /// The `tenc` default constant IV, when the track declares one (CBCS with
+    /// `default_Per_Sample_IV_Size == 0` and a 16-byte constant IV).
+    constant_iv: Option<[u8; 16]>,
+}
+
+/// The protection of the single protected audio track in `prefix` (the head
+/// of a CENC/CBCS MP4, at least through its `moov` box): its key id, and the
+/// constant IV when it has one.
+fn track_crypto(prefix: &[u8]) -> Result<TrackCrypto, CencError> {
     let top = Boxes {
         data: prefix,
         tolerate_cut: true,
@@ -139,7 +149,8 @@ pub fn track_kid(prefix: &[u8]) -> Result<[u8; 16], CencError> {
     }
     let moov = moov.ok_or(CencError::NoMovieHeader)?;
 
-    let mut found: Option<[u8; 16]> = None;
+    let mut found_kid: Option<[u8; 16]> = None;
+    let mut found_iv: Option<[u8; 16]> = None;
     for item in boxes(moov) {
         let item = item?;
         if &item.kind != b"trak" {
@@ -167,20 +178,43 @@ pub fn track_kid(prefix: &[u8]) -> Result<[u8; 16], CencError> {
         let entries = stsd.get(8..).ok_or(CencError::Malformed)?;
         for entry in boxes(entries).take(entry_count as usize) {
             let entry = entry?;
-            let Some(kid) = sample_entry_kid(entry.payload)? else {
+            let Some(crypto) = sample_entry_crypto(entry.payload)? else {
                 continue;
             };
-            match found {
-                Some(previous) if previous != kid => return Err(CencError::MultipleKeys),
-                _ => found = Some(kid),
+            match found_kid {
+                Some(previous) if previous != crypto.kid => {
+                    return Err(CencError::MultipleKeys);
+                }
+                _ => found_kid = Some(crypto.kid),
+            }
+            if found_iv.is_none() {
+                found_iv = crypto.constant_iv;
             }
         }
     }
-    found.ok_or(CencError::NoProtectedTrack)
+    let kid = found_kid.ok_or(CencError::NoProtectedTrack)?;
+    Ok(TrackCrypto {
+        kid,
+        constant_iv: found_iv,
+    })
 }
 
-/// The `tenc` key id of one audio sample entry (`None` if unprotected).
-fn sample_entry_kid(entry: &[u8]) -> Result<Option<[u8; 16]>, CencError> {
+/// The key id of the protected audio track in `prefix` (the head of a CENC
+/// MP4, at least through its `moov` box).
+pub fn track_kid(prefix: &[u8]) -> Result<[u8; 16], CencError> {
+    track_crypto(prefix).map(|crypto| crypto.kid)
+}
+
+/// The CBCS default constant IV of the protected audio track in `prefix`,
+/// when it declares one; `None` when the track uses per-sample IVs or carries
+/// no comparable (16-byte) constant IV.
+pub fn track_constant_iv(prefix: &[u8]) -> Result<Option<[u8; 16]>, CencError> {
+    track_crypto(prefix).map(|crypto| crypto.constant_iv)
+}
+
+/// The `tenc` protection of one audio sample entry: its key id and, for CBCS,
+/// its constant IV. `None` if the entry is unprotected.
+fn sample_entry_crypto(entry: &[u8]) -> Result<Option<TrackCrypto>, CencError> {
     // AudioSampleEntry: reserved (6) + data_reference_index (2) + version (2)
     // + revision (2) + vendor (4) + channels (2) + sample size (2) +
     // pre_defined (2) + reserved (2) + sample rate (4) = 28 bytes, then the
@@ -220,10 +254,34 @@ fn sample_entry_kid(entry: &[u8]) -> Result<Option<[u8; 16]>, CencError> {
     };
     // tenc: version/flags (4) + reserved (1) + reserved or pattern (1) +
     // default_isProtected (1) + default_Per_Sample_IV_Size (1) +
-    // default_KID (16).
+    // default_KID (16). When default_isProtected == 1 and the per-sample IV
+    // size is 0 (CBCS constant IV), a 1-byte default_constant_IV_size and the
+    // IV itself follow the key id.
     let is_protected = *tenc.get(6).ok_or(CencError::Malformed)? != 0;
-    let kid = tenc.get(8..24).ok_or(CencError::Malformed)?;
-    Ok(is_protected.then(|| kid.try_into().expect("16 bytes")))
+    if !is_protected {
+        return Ok(None);
+    }
+    let kid: [u8; 16] = tenc
+        .get(8..24)
+        .ok_or(CencError::Malformed)?
+        .try_into()
+        .expect("16 bytes");
+    let per_sample_iv_size = *tenc.get(7).ok_or(CencError::Malformed)?;
+    let constant_iv = if per_sample_iv_size == 0 {
+        match tenc.get(24) {
+            // Only a 16-byte constant IV is comparable to a licensed IV; a
+            // tenc that stops after the key id carries none.
+            Some(&iv_size) => tenc
+                .get(25..25 + iv_size as usize)
+                .ok_or(CencError::Malformed)?
+                .try_into()
+                .ok(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    Ok(Some(TrackCrypto { kid, constant_iv }))
 }
 
 /// Reads the track key id from the head of a local CENC file.
@@ -234,6 +292,18 @@ pub fn file_track_kid(path: &Path) -> std::io::Result<Result<[u8; 16], CencError
         .take(INIT_READ_LIMIT)
         .read_to_end(&mut prefix)?;
     Ok(track_kid(&prefix))
+}
+
+/// Reads the track's CBCS constant IV from the head of a local file.
+pub fn file_track_constant_iv(
+    path: &Path,
+) -> std::io::Result<Result<Option<[u8; 16]>, CencError>> {
+    use std::io::Read as _;
+    let mut prefix = Vec::new();
+    std::fs::File::open(path)?
+        .take(INIT_READ_LIMIT)
+        .read_to_end(&mut prefix)?;
+    Ok(track_constant_iv(&prefix))
 }
 
 /// Test fixtures: a minimal CENC init segment. Public to the crate so the
@@ -268,6 +338,24 @@ pub(crate) mod fixtures {
     /// A protected (`enca`) audio sample entry carrying `kid`.
     pub(crate) fn enca(kid: [u8; 16]) -> Vec<u8> {
         enca_with(0, 0, kid, true)
+    }
+
+    /// A `tenc` declaring a CBCS constant IV (`default_Per_Sample_IV_Size` 0,
+    /// then the constant IV).
+    fn tenc_cbcs(kid: [u8; 16], iv: [u8; 16]) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0, 0, 0, 1, 0];
+        payload.extend_from_slice(&kid);
+        payload.push(iv.len() as u8);
+        payload.extend_from_slice(&iv);
+        boxed(b"tenc", &payload)
+    }
+
+    /// A protected (`enca`) audio sample entry carrying a CBCS `tenc`.
+    pub(crate) fn enca_cbcs(kid: [u8; 16], iv: [u8; 16]) -> Vec<u8> {
+        let mut payload = vec![0u8; 28];
+        payload.extend(boxed(b"esds", &[0u8; 12]));
+        payload.extend(boxed(b"sinf", &boxed(b"schi", &tenc_cbcs(kid, iv))));
+        boxed(b"enca", &payload)
     }
 
     /// A `trak` with the given handler type and sample entries.
@@ -321,6 +409,18 @@ mod tests {
         assert_eq!(track_kid(&file), Ok(KID_A));
         // The media data may be cut off by the prefix limit.
         assert_eq!(track_kid(&file[..file.len() - 10]), Ok(KID_A));
+    }
+
+    #[test]
+    fn reads_the_cbcs_constant_iv() {
+        let iv = [0x5A; 16];
+        let cbcs = init_segment(&[trak(b"soun", &[enca_cbcs(KID_A, iv)])]);
+        assert_eq!(track_kid(&cbcs), Ok(KID_A));
+        assert_eq!(track_constant_iv(&cbcs), Ok(Some(iv)));
+        // A per-sample-IV (non-CBCS) track declares no constant IV.
+        let per_sample = init_segment(&[trak(b"soun", &[enca(KID_A)])]);
+        assert_eq!(track_kid(&per_sample), Ok(KID_A));
+        assert_eq!(track_constant_iv(&per_sample), Ok(None));
     }
 
     #[test]

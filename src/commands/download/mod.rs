@@ -49,6 +49,7 @@ mod decrypt;
 mod info;
 mod orphans;
 mod reorganize;
+pub(crate) mod fairplay;
 pub(crate) mod request_kind;
 pub(crate) mod widevine;
 
@@ -81,6 +82,7 @@ const H_ARTIFACTS: &str = "Artifacts";
 const H_BEHAVIOR: &str = "Download behavior";
 const H_DECRYPT: &str = "Decryption";
 const H_WIDEVINE: &str = "Widevine (streaming / DASH)";
+const H_FAIRPLAY: &str = "FairPlay (streaming / HLS)";
 
 #[async_trait::async_trait]
 impl super::Command for DownloadCommand {
@@ -254,6 +256,17 @@ impl super::Command for DownloadCommand {
                     ),
             )
             .arg(
+                Arg::new("fairplay")
+                    .help_heading(H_FAIRPLAY)
+                    .long("fairplay")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with("widevine")
+                    .help(
+                        "Force the FairPlay/HLS path (needs a configured licensing helper; \
+                         see `account fairplay set`). Reuses --codec and --spatial.",
+                    ),
+            )
+            .arg(
                 Arg::new("codec")
                     .help_heading(H_WIDEVINE)
                     .long("codec")
@@ -313,6 +326,7 @@ impl super::Command for DownloadCommand {
         // and the format-aware `--missing` selection (AUD-96), which uses the
         // same request_kind candidates as the per-item skip.
         let force_widevine = matches.get_flag("widevine");
+        let force_fairplay = matches.get_flag("fairplay");
         let codec_xhe = matches.get_one::<String>("codec").map(String::as_str) == Some("xhe");
 
         // Parsed up front: `--missing` resolves the item source from the
@@ -367,7 +381,7 @@ impl super::Command for DownloadCommand {
             &marketplace,
             matches,
             &base_targets,
-            request_kind::candidates(force_widevine, codec_xhe, quality),
+            request_kind::candidates(force_fairplay, force_widevine, codec_xhe, quality),
             include_podcasts,
         )
         .await?;
@@ -444,6 +458,13 @@ impl super::Command for DownloadCommand {
             // Surface the real reason (no CDM configured) instead of per-item.
             widevine::load_cdm(ctx)?;
         }
+        // FairPlay/HLS path: `--fairplay` only (never automatic), so the helper
+        // is loaded just when forced — surfacing a missing one up front.
+        let fp_bridge = if force_fairplay {
+            Some(fairplay::load_bridge(ctx)?)
+        } else {
+            None
+        };
 
         // In-flight collision claims of this run (A4): shared across the
         // concurrent batch so identically-named distinct titles cannot
@@ -464,7 +485,9 @@ impl super::Command for DownloadCommand {
             widevine: force_widevine,
             codec_xhe,
             spatial,
+            fairplay: force_fairplay,
             cdm: cdm.as_ref(),
+            fp_bridge: fp_bridge.as_ref(),
             external: &external,
             mp: multi.as_ref(),
             claims: &claims,

@@ -759,6 +759,62 @@ pub(crate) fn redact_url(url: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fairplay_codecs_offers_ec3_only_with_spatial() {
+        assert_eq!(fairplay_codecs(false, false), ["mp4a.40.2"]);
+        assert_eq!(fairplay_codecs(false, true), ["mp4a.40.2", "mp4a.40.42"]);
+        // `--spatial` additionally offers E-AC-3 JOC (`ec+3`).
+        assert_eq!(fairplay_codecs(true, false), ["mp4a.40.2", "ec+3"]);
+        assert_eq!(
+            fairplay_codecs(true, true),
+            ["mp4a.40.2", "mp4a.40.42", "ec+3"]
+        );
+    }
+
+    #[test]
+    fn parse_fairplay_grant_reads_cert_url_and_metadata() {
+        let payload = serde_json::json!({
+            "content_license": {
+                "status_code": "Granted",
+                "drm_type": "FairPlay",
+                "license_id": "lid-1",
+                "certificate": "Y2VydA==",
+                "license_response": "https://cdn.example.com/signed/master.m3u8",
+                "expiration_date": "2099-01-01T00:00:00Z",
+                "acr": "acr-1",
+                "content_metadata": {
+                    "content_reference": {
+                        "content_format": "AAC_44_128",
+                        "content_size_in_bytes": 123456u64,
+                        "version": "1",
+                        "file_version": "1",
+                    }
+                }
+            }
+        });
+        let grant = parse_fairplay_grant(&payload, "B01234567X").unwrap();
+        assert_eq!(grant.certificate, "Y2VydA==");
+        assert_eq!(grant.master_url, "https://cdn.example.com/signed/master.m3u8");
+        assert_eq!(grant.license_id.as_deref(), Some("lid-1"));
+        assert_eq!(grant.content_format.as_deref(), Some("AAC_44_128"));
+        assert_eq!(grant.content_size, Some(123456));
+        // acr + version -> a resume identity.
+        assert_eq!(grant.identity().unwrap().version_tag, "acr-1:1");
+
+        // A denial surfaces the server's reason.
+        let denied = serde_json::json!({
+            "content_license": { "status_code": "Denied", "message": "no right" }
+        });
+        let error = parse_fairplay_grant(&denied, "B01234567X").unwrap_err();
+        assert!(error.to_string().contains("no right"), "{error}");
+
+        // A non-FairPlay drm_type is rejected.
+        let wrong = serde_json::json!({
+            "content_license": { "drm_type": "Widevine", "license_response": "x" }
+        });
+        assert!(parse_fairplay_grant(&wrong, "B01234567X").is_err());
+    }
+
     /// Locks the resume writers to the predicate: whatever `part_path` and
     /// `version_marker_path` produce must count as a resume artifact, and
     /// final files or key sidecars must not.
@@ -1553,6 +1609,196 @@ pub async fn request_drmlicense(
     base64::engine::general_purpose::STANDARD
         .decode(license_b64)
         .map_err(|_| ApiError::LicenseResponse(asin.to_owned()))
+}
+
+/// Codecs to offer for a FairPlay licenserequest. Mirrors [`widevine_codecs`]:
+/// AAC-LC (`mp4a.40.2`) is always offered; `xhe` also offers xHE-AAC
+/// (`mp4a.40.42`); `spatial` also offers E-AC-3 JOC (`ec+3`). The server picks
+/// the best it can deliver.
+pub fn fairplay_codecs(spatial: bool, xhe: bool) -> Vec<&'static str> {
+    let mut codecs = vec!["mp4a.40.2"];
+    if xhe {
+        codecs.push("mp4a.40.42");
+    }
+    if spatial {
+        codecs.push("ec+3");
+    }
+    codecs
+}
+
+/// A granted FairPlay (HLS/CBCS) license: the server certificate and the HLS
+/// master URL, plus the metadata we record. The content key comes later (the
+/// account's external licensing helper, from the CKC that `drmlicense`
+/// returns).
+#[derive(Clone)]
+pub struct FairPlayGrant {
+    /// `content_license.certificate` — the server certificate (Base64 DER),
+    /// passed through to the licensing helper.
+    pub certificate: String,
+    /// `content_license.license_response` — the HLS master URL.
+    pub master_url: String,
+    /// `content_license.license_id`, echoed back on the content-key request.
+    pub license_id: Option<String>,
+    /// Audible Content Reference.
+    pub acr: Option<String>,
+    /// Content version.
+    pub version: Option<String>,
+    /// SKU.
+    pub sku: Option<String>,
+    /// File revision of the content (`content_reference.file_version`).
+    pub file_version: Option<String>,
+    /// Server content format (`content_reference.content_format`, e.g.
+    /// `AAC_44_128`) — used for naming and records.
+    pub content_format: Option<String>,
+    /// Size of the encrypted media in bytes as the license states it. The CDN
+    /// file is larger (it adds the segment index), so this is a diagnostic
+    /// value, not the transfer's completion criterion.
+    pub content_size: Option<u64>,
+    /// `content_license.expiration_date` (RFC 3339), if the grant has one.
+    pub expiration_date: Option<String>,
+    /// Companion PDF URL, if the title has one and `pdf_url` was requested.
+    pub pdf_url: Option<String>,
+}
+
+// The master URL is signed and the certificate is noise — `Debug` prints
+// neither (same rule as the Widevine grant).
+impl std::fmt::Debug for FairPlayGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FairPlayGrant")
+            .field("certificate", &"<certificate>")
+            .field("master_url", &"<signed URL>")
+            .field("license_id", &self.license_id)
+            .field("acr", &self.acr)
+            .field("version", &self.version)
+            .field("sku", &self.sku)
+            .field("file_version", &self.file_version)
+            .field("content_format", &self.content_format)
+            .field("content_size", &self.content_size)
+            .field("expiration_date", &self.expiration_date)
+            .field("pdf_url", &self.pdf_url.as_ref().map(|_| "<signed URL>"))
+            .finish()
+    }
+}
+
+impl FairPlayGrant {
+    /// What a partial transfer must belong to in order to be resumed in a
+    /// later program run. `None` unless the grant carries both `acr` and
+    /// `version`.
+    pub fn identity(&self) -> Option<cenc::ContentIdentity> {
+        match (&self.acr, &self.version) {
+            (Some(acr), Some(version)) if !acr.is_empty() && !version.is_empty() => {
+                Some(cenc::ContentIdentity {
+                    version_tag: format!("{acr}:{version}"),
+                    file_version: self.file_version.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Requests a FairPlay (HLS/CBCS) license for a title — the parallel to
+/// [`request_widevine_license`] for the FairPlay path. Errors if the grant is
+/// not FairPlay.
+pub async fn request_fairplay_license(
+    client: &Client,
+    country_code: &str,
+    asin: &str,
+    quality: Quality,
+    spatial: bool,
+    xhe: bool,
+) -> Result<FairPlayGrant, ApiError> {
+    let body = serde_json::json!({
+        "supported_media_features": {
+            "drm_types": ["FairPlay"],
+            "codecs": fairplay_codecs(spatial, xhe),
+            "previews": false,
+            "catalog_samples": false,
+        },
+        "spatial": spatial,
+        "consumption_type": "Download",
+        "quality": quality.api_value(),
+        "tenant_id": "Audible",
+        "response_groups": "content_reference,certificate,pdf_url",
+    });
+    let payload =
+        send_licenserequest(client, country_code, asin, "licenserequest", body, true).await?;
+    parse_fairplay_grant(&payload, asin)
+}
+
+/// Parses a FairPlay licenserequest response into a grant. Pure (no I/O) so
+/// the parsing stays unit-testable.
+fn parse_fairplay_grant(
+    payload: &serde_json::Value,
+    asin: &str,
+) -> Result<FairPlayGrant, ApiError> {
+    let license = &payload["content_license"];
+    // An explicit denial comes back as HTTP 200 with `status_code: "Denied"`
+    // — surface the server's reason like the other paths do (AUD-104).
+    if license["status_code"].as_str() == Some("Denied") {
+        let message = license["message"]
+            .as_str()
+            .unwrap_or("no reason given")
+            .to_owned();
+        return Err(ApiError::LicenseDenied(message));
+    }
+    if license["drm_type"].as_str() != Some("FairPlay") {
+        return Err(ApiError::LicenseResponse(asin.to_owned()));
+    }
+    let metadata = &license["content_metadata"];
+    // The content_reference fields share the aaxc path's parser (D9).
+    let reference = crate::models::content::ContentReference::parse(license);
+    let certificate = license["certificate"]
+        .as_str()
+        .ok_or_else(|| ApiError::LicenseResponse(asin.to_owned()))?
+        .to_owned();
+    let master_url = license["license_response"]
+        .as_str()
+        .ok_or_else(|| ApiError::LicenseResponse(asin.to_owned()))?
+        .to_owned();
+    Ok(FairPlayGrant {
+        certificate,
+        master_url,
+        license_id: license["license_id"].as_str().map(str::to_owned),
+        acr: reference.acr,
+        version: reference.version,
+        sku: reference.sku,
+        file_version: reference.file_version,
+        content_format: reference.content_format,
+        content_size: reference.content_size,
+        expiration_date: license["expiration_date"].as_str().map(str::to_owned),
+        // Same `pdf_url` rule as the aaxc/Widevine paths (D6).
+        pdf_url: crate::models::content::pdf_url_from_license(license, Some(metadata)),
+    })
+}
+
+/// Requests the FairPlay content key context (`drmlicense`) for a title, given
+/// the Base64 license challenge the licensing helper produced. Returns the CKC
+/// (Base64 on the wire) that the helper turns into the content key. Neither
+/// the challenge nor the CKC carries a plaintext key.
+pub async fn request_fairplay_ckc(
+    client: &Client,
+    country_code: &str,
+    asin: &str,
+    challenge: &str,
+    license_id: Option<&str>,
+) -> Result<String, ApiError> {
+    let mut body = serde_json::json!({
+        "asin": asin,
+        "consumption_type": "Download",
+        "drm_type": "FairPlay",
+        "tenant_id": "Audible",
+        "licenseChallenge": challenge,
+    });
+    if let Some(id) = license_id {
+        body["license_id"] = serde_json::Value::String(id.to_owned());
+    }
+    let payload =
+        send_licenserequest(client, country_code, asin, "drmlicense", body, false).await?;
+    payload["license"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::LicenseResponse(asin.to_owned()))
 }
 
 /// Extracts `error_code` and `message` from a failed licenserequest body.
