@@ -535,22 +535,37 @@ async fn run_password_command_within(
     let mut cmd = shell(command);
     // No stdin, as it has always been: the command must not take what is
     // piped into `audible` itself (`api --body -`). `kill_on_drop` ends the
-    // shell when the wait is given up; a command the shell started may
-    // outlive it, but it no longer blocks the run. That is why the wait is a
+    // shell when the wait is given up. That is why the wait is a
     // `tokio::process` future and not a blocking task: a blocking task cannot
     // be dropped, so a timeout around one would leak its thread as well.
-    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().context("could not run password_command")?;
+    #[cfg(windows)]
+    let pid = child.id();
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
 
     let output = match bound {
-        Some(bound) => match tokio::time::timeout(bound, cmd.output()).await {
+        Some(bound) => match tokio::time::timeout(bound, &mut wait).await {
             Ok(output) => output,
-            Err(_) => bail!(
-                "password_command did not produce a passphrase within {}s; gave up waiting \
-                 — unlock the secret store first, or make the command non-interactive",
-                bound.as_secs()
-            ),
+            Err(_) => {
+                // The shell is still alive here, so its tree can be found.
+                // On Unix a command the shell started may outlive the shell,
+                // but it does not block the run.
+                #[cfg(windows)]
+                end_process_tree(pid).await;
+                bail!(
+                    "password_command did not produce a passphrase within {}s; gave up \
+                     waiting — unlock the secret store first, or make the command \
+                     non-interactive",
+                    bound.as_secs()
+                )
+            }
         },
-        None => cmd.output().await,
+        None => wait.await,
     }
     .context("could not run password_command")?;
 
@@ -596,6 +611,27 @@ fn shell(command: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("cmd");
     cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
     cmd
+}
+
+/// Ends the shell and everything it started.
+///
+/// On Windows killing the shell alone does not end the wait. The program the
+/// shell started keeps running and keeps the output pipes open. Those pipes
+/// are read on blocking threads, and a runtime waits for such threads when it
+/// shuts down — so the run would end only when the program does, which is the
+/// hang the bound is there to end (AUD-340). With the whole tree gone the
+/// pipes close. Best effort: if `taskkill` cannot be run, the wait is as long
+/// as it was.
+#[cfg(windows)]
+async fn end_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    let _ = tokio::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
 }
 
 fn password_required(error: &AuthError) -> bool {
@@ -693,8 +729,11 @@ mod password_tests {
         );
     }
 
-    #[tokio::test]
-    async fn command_that_hangs_is_given_up_on_and_reported() {
+    /// The clock runs until the runtime is gone: on Windows a command that
+    /// was left running kept the runtime from shutting down, so the run did
+    /// not end before the command did (AUD-340).
+    #[test]
+    fn command_that_hangs_is_given_up_on_and_reported() {
         // A command that never exits on its own; the bound is short so the
         // test is fast, but it is the same code path as the 60s default.
         // `exec` turns the shell into `sleep`, so giving up kills it and the
@@ -707,12 +746,23 @@ mod password_tests {
         #[cfg(windows)]
         let command = "ping -n 61 127.0.0.1 > NUL";
         let bound = std::time::Duration::from_millis(250);
-        let err = run_password_command_within(command, Some(bound))
-            .await
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(run_password_command_within(command, Some(bound)))
             .unwrap_err()
             .to_string();
+        drop(runtime);
+        let took = started.elapsed();
         assert!(err.contains("did not produce a passphrase"), "{err}");
         assert!(err.contains("gave up waiting"), "{err}");
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "giving up took {took:?}"
+        );
     }
 
     #[tokio::test]
