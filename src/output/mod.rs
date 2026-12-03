@@ -170,7 +170,7 @@ pub fn render(output: &Output, format: OutputFormat, warnings: &[Warning]) -> St
         (Output::Table { rows, .. }, OutputFormat::Table) if rows.is_empty() => String::new(),
         (Output::Table { columns, rows }, OutputFormat::Table) => {
             let mut table = ComfyTable::new();
-            table.load_preset(presets::NOTHING);
+            table.load_style(presets::NOTHING);
             table.set_header(columns.iter().map(|c| c.to_uppercase()));
             for row in rows {
                 table.add_row(row.clone());
