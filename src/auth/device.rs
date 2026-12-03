@@ -7,8 +7,7 @@
 
 use std::str::FromStr;
 
-use chacha20poly1305::aead::OsRng;
-use chacha20poly1305::aead::rand_core::RngCore;
+use crate::crypto::fill_random;
 
 /// Which device profile to register as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,7 +219,7 @@ impl Device {
 fn random_serial() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut bytes = [0u8; 40];
-    OsRng.fill_bytes(&mut bytes);
+    fill_random(&mut bytes);
     bytes
         .iter()
         .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)

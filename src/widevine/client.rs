@@ -11,22 +11,21 @@
 //! zeroized where held and never logged.
 
 use aes::Aes128;
-use cbc::cipher::{BlockDecryptMut as _, KeyIvInit as _, block_padding::Pkcs7};
-use chacha20poly1305::aead::OsRng;
-use chacha20poly1305::aead::rand_core::RngCore as _;
+use cbc::cipher::{BlockModeDecrypt as _, KeyIvInit as _, block_padding::Pkcs7};
 use cmac::Cmac;
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use prost::Message as _;
 use rsa::pkcs1::DecodeRsaPrivateKey as _;
 use rsa::pss::SigningKey;
-use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _};
-use rsa::{Oaep, RsaPrivateKey};
+use rsa::signature::{SignatureEncoding as _, Signer as _};
+use rsa::{Oaep, PrivateKey};
 use sha1::Sha1;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::device::Device;
 use super::proto;
+use crate::crypto::fill_random;
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
@@ -77,7 +76,7 @@ pub struct Challenge {
 
 /// A Widevine CDM instance bound to one device.
 pub struct Cdm {
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
     /// Serialized `ClientIdentification` (opaque; embedded into the request).
     client_id: Vec<u8>,
 }
@@ -85,7 +84,7 @@ pub struct Cdm {
 impl Cdm {
     /// Builds a CDM from a parsed device blob.
     pub fn from_device(device: &Device) -> Result<Self, ClientError> {
-        let private_key = RsaPrivateKey::from_pkcs1_der(device.private_key_der())
+        let private_key = PrivateKey::from_pkcs1_der(device.private_key_der())
             .map_err(|_| ClientError::PrivateKey)?;
         Ok(Self {
             private_key,
@@ -101,7 +100,9 @@ impl Cdm {
         offline: bool,
     ) -> Result<Challenge, ClientError> {
         let mut request_id = [0u8; 16];
-        OsRng.fill_bytes(&mut request_id);
+        fill_random(&mut request_id);
+        let mut nonce = [0u8; 4];
+        fill_random(&mut nonce);
         let license_type = if offline {
             proto::LicenseType::Offline
         } else {
@@ -123,15 +124,15 @@ impl Cdm {
             r#type: Some(proto::license_request::RequestType::New as i32),
             request_time: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
             protocol_version: Some(proto::ProtocolVersion::Version21 as i32),
-            key_control_nonce: Some(OsRng.next_u32() % (1 << 31) + 1),
+            key_control_nonce: Some(u32::from_le_bytes(nonce) % (1 << 31) + 1),
             ..Default::default()
         };
         let request = request.encode_to_vec();
 
         // RSA-PSS over SHA-1 (salt length = digest length, matching the app).
+        // The salt comes from the operating system's random number generator.
         let signing_key = SigningKey::<Sha1>::new(self.private_key.clone());
-        let mut rng = OsRng;
-        let signature = signing_key.sign_with_rng(&mut rng, &request).to_vec();
+        let signature = signing_key.sign(&request).to_vec();
 
         let signed = proto::SignedMessage {
             r#type: Some(proto::signed_message::MessageType::LicenseRequest as i32),
@@ -160,7 +161,7 @@ impl Cdm {
         let session_key = Zeroizing::new(
             self.private_key
                 .decrypt(
-                    Oaep::new::<Sha1>(),
+                    Oaep::<Sha1>::new(),
                     signed.session_key.as_deref().unwrap_or_default(),
                 )
                 .map_err(|_| ClientError::SessionKey)?,
@@ -190,7 +191,7 @@ impl Cdm {
             let ciphertext = container.key.as_deref().unwrap_or_default();
             let plain = Aes128CbcDec::new_from_slices(&enc_key, iv)
                 .map_err(|_| ClientError::Decrypt)?
-                .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+                .decrypt_padded_vec::<Pkcs7>(ciphertext)
                 .map_err(|_| ClientError::Decrypt)?;
             // A CENC key id is exactly 16 bytes. Anything else cannot be
             // the id of a track — padding or truncating it could make it

@@ -1,6 +1,6 @@
 {
   "_comment": "Metadata for the synthetic legacy auth-file fixtures.",
-  "generator": "audible==0.10.0",
+  "generator": "audible==0.13.1",
   "password": "fixture-password-1234",
   "files": {
     "plain": "legacy_plain.json",

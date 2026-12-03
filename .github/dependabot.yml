@@ -40,9 +40,13 @@ updates:
       # and every library above them is bound to one generation. Bumping a single
       # crate does not compile — `aes` on cipher 0.4 cannot serve `cmac` on
       # cipher 0.5. Offered one by one, they were eight pull requests that were
-      # all closed again; as a group they are one, they carry the truth ("these
-      # move together"), and when `rsa` finally ships a stable 0.10 — today it is
-      # only at 0.10.0-rc — that single PR *is* the upgrade (AUD-184).
+      # all closed again; as a group they are one, and they carry the truth
+      # ("these move together").
+      #
+      # The group pull request shows that a generation is due; it may not build.
+      # The move to the digest 0.11 generation (AUD-184) was made by hand: `rsa`
+      # and `argon2` had dropped features that `Cargo.toml` asked for, and
+      # Dependabot does not change a feature list.
       #
       # Deliberately a group and NOT `ignore`: the documentation does not state
       # clearly whether ignore conditions also suppress advisory-driven security
