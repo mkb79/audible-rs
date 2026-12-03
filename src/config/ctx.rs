@@ -448,8 +448,30 @@ fn env_password(account_name: &str) -> Result<SecretString> {
 
 /// Resolves the non-interactive auth-file passphrase for an account per its
 /// `password_source`. `Ok(None)` for `prompt` — the caller prompts on
-/// demand. Blocking work (command/file IO) runs off the async executor.
+/// demand. A `file` account without an entry in the passwords file is an
+/// error: there is nothing to open the auth file with.
 pub(crate) async fn resolve_password(
+    config_dir: &Path,
+    account_name: &str,
+    account: &Account,
+) -> Result<Option<SecretString>> {
+    let stored = stored_password(config_dir, account_name, account).await?;
+    if stored.is_none() && account.password_source == PasswordSource::File {
+        bail!(
+            "no passwords entry for account {account_name:?} in {} — add it with \
+             `audible account password source file -a {account_name}`",
+            passwords::resolve_path(config_dir, account).display()
+        );
+    }
+    Ok(stored)
+}
+
+/// The passphrase the account's source has on record. `Ok(None)` for
+/// `prompt`, and for a `file` account without an entry in the passwords
+/// file: [`resolve_password`] makes that an error, while `account password
+/// source file` — the command that writes the entry — reads it as "nothing
+/// stored yet". Blocking work (command/file IO) runs off the async executor.
+pub(crate) async fn stored_password(
     config_dir: &Path,
     account_name: &str,
     account: &Account,
@@ -468,20 +490,12 @@ pub(crate) async fn resolve_password(
         }
         PasswordSource::File => {
             let path = passwords::resolve_path(config_dir, account);
-            let lookup_path = path.clone();
             let account_owned = account_name.to_owned();
-            let found = tokio::task::spawn_blocking(move || {
-                passwords::lookup(&lookup_path, &account_owned)
-            })
-            .await
-            .expect("blocking passwords lookup must not panic")?;
-            found.map(Some).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no passwords entry for account {account_name:?} in {} — add it with \
-                     `audible account password source {account_name} file`",
-                    path.display()
-                )
-            })
+            let found =
+                tokio::task::spawn_blocking(move || passwords::lookup(&path, &account_owned))
+                    .await
+                    .expect("blocking passwords lookup must not panic")?;
+            Ok(found)
         }
     }
 }
@@ -617,6 +631,30 @@ mod password_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no passwords entry"), "{err}");
-        assert!(err.contains("account password source"), "{err}");
+        // The hint has to be a command that parses: the mode is the only
+        // positional argument, the account comes from `-a`.
+        assert!(
+            err.contains("`audible account password source file -a alice`"),
+            "{err}"
+        );
+    }
+
+    /// `account password source file` writes the entry, so it must be able
+    /// to ask for what is stored without failing on the entry it is about
+    /// to write.
+    #[tokio::test]
+    async fn stored_password_reads_a_missing_file_entry_as_nothing_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let acc = account(PasswordSource::File);
+        let stored = stored_password(dir.path(), "alice", &acc).await.unwrap();
+        assert!(stored.is_none());
+
+        let path = passwords::default_path(dir.path());
+        passwords::upsert(&path, "alice", &SecretString::from("filepass")).unwrap();
+        let stored = stored_password(dir.path(), "alice", &acc)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.expose_secret(), "filepass");
     }
 }
