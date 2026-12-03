@@ -10,7 +10,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::{SignatureEncoding, Signer};
@@ -72,7 +72,7 @@ impl RequestSigner {
     /// Creates a signer from a PKCS#1 PEM private key (the
     /// `device_private_key` of an auth file) and the matching adp_token.
     pub fn new(private_key_pem: &str, adp_token: impl Into<String>) -> Result<Self, SigningError> {
-        let key = RsaPrivateKey::from_pkcs1_pem(private_key_pem)?;
+        let key = PrivateKey::from_pkcs1_pem(private_key_pem)?;
         Ok(Self {
             signing_key: SigningKey::new(key),
             adp_token: adp_token.into(),

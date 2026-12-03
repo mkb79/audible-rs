@@ -33,13 +33,11 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chacha20poly1305::aead::OsRng;
-use chacha20poly1305::aead::rand_core::RngCore;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::crypto::{self, CryptoError, XCHACHA_NONCE_LEN};
+use crate::crypto::{self, CryptoError, XCHACHA_NONCE_LEN, fill_random};
 
 /// Marker in the `format` field of the envelope.
 pub const ENVELOPE_FORMAT: &str = "audible-rs-auth";
@@ -186,9 +184,9 @@ pub fn encrypt_with_params(
     params: KdfParams,
 ) -> Result<String, AuthFileError> {
     let mut salt = [0u8; SALT_LEN];
-    OsRng.fill_bytes(&mut salt);
+    fill_random(&mut salt);
     let mut nonce = [0u8; XCHACHA_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    fill_random(&mut nonce);
 
     let mut envelope = Envelope {
         format: ENVELOPE_FORMAT.to_owned(),

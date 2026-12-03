@@ -8,9 +8,11 @@
 use aes::{Aes128, Aes256};
 use argon2::{Algorithm, Argon2, Params, Version};
 use cbc::cipher::block_padding::{NoPadding, Pkcs7};
-use cbc::cipher::{BlockDecryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
+use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use rand::TryRng as _;
+use rand::rngs::SysRng;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -35,6 +37,19 @@ pub enum CryptoError {
     /// Decryption failed — wrong password or corrupted data.
     #[error("decryption failed (wrong password or corrupted data)")]
     Decrypt,
+}
+
+/// Fills `dest` with bytes from the operating system's random number
+/// generator — the source for salts, nonces, tokens and device serials.
+///
+/// # Panics
+///
+/// Panics if the operating system cannot supply random bytes. Nothing that
+/// calls this can continue safely without them.
+pub fn fill_random(dest: &mut [u8]) {
+    SysRng
+        .try_fill_bytes(dest)
+        .expect("the operating system's random number generator failed");
 }
 
 /// Derives a 32-byte key from a password with Argon2id (v1.3).
@@ -77,10 +92,10 @@ pub fn xchacha20poly1305_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .encrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -96,10 +111,10 @@ pub fn xchacha20poly1305_decrypt(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: ciphertext,
                 aad,
@@ -121,7 +136,7 @@ pub fn aes128_cbc_decrypt_nopad(
     let decryptor =
         cbc::Decryptor::<Aes128>::new_from_slices(key, iv).map_err(|_| CryptoError::Decrypt)?;
     decryptor
-        .decrypt_padded_vec_mut::<NoPadding>(ciphertext)
+        .decrypt_padded_vec::<NoPadding>(ciphertext)
         .map(Zeroizing::new)
         .map_err(|_| CryptoError::Decrypt)
 }
@@ -135,7 +150,7 @@ pub fn aes256_cbc_decrypt_pkcs7(
     let decryptor =
         cbc::Decryptor::<Aes256>::new_from_slices(key, iv).map_err(|_| CryptoError::Decrypt)?;
     decryptor
-        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .decrypt_padded_vec::<Pkcs7>(ciphertext)
         .map(Zeroizing::new)
         .map_err(|_| CryptoError::Decrypt)
 }

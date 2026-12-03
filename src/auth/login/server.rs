@@ -24,8 +24,6 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chacha20poly1305::aead::OsRng;
-use chacha20poly1305::aead::rand_core::RngCore;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -38,6 +36,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::api::locale::{self, Locale};
 use crate::auth::device::{Device, DeviceKind};
+use crate::crypto::fill_random;
 
 use super::internal::BROWSER_USER_AGENT;
 use super::{LoginError, Pkce, authorize_url, generate_frc, username_login_supported};
@@ -115,7 +114,7 @@ impl LoginServer {
     pub async fn bind(addr: SocketAddr, defaults: LoginDefaults) -> Result<Self, LoginError> {
         // Unguessable session token: the proxy only serves under this path.
         let mut token = [0u8; 16];
-        OsRng.fill_bytes(&mut token);
+        fill_random(&mut token);
         let proxy_prefix = format!("/{}", hex::encode(token));
 
         let (code_tx, code_rx) = mpsc::channel(1);

@@ -34,12 +34,11 @@ pub use server::{LoginDefaults, LoginServer};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chacha20poly1305::aead::OsRng;
-use chacha20poly1305::aead::rand_core::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::api::locale::Locale;
+use crate::crypto::fill_random;
 
 use super::device::Device;
 use super::{AuthError, Authenticator};
@@ -124,7 +123,7 @@ impl Pkce {
     /// app's `openid.oa2.code_verifier` / `code_challenge`.
     pub fn generate() -> Self {
         let mut raw = [0u8; 32];
-        OsRng.fill_bytes(&mut raw);
+        fill_random(&mut raw);
         let verifier = URL_SAFE_NO_PAD.encode(raw);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         Self {
@@ -151,7 +150,7 @@ impl Pkce {
 /// fingerprint encryption is needed.
 pub fn generate_frc() -> String {
     let mut raw = [0u8; 313];
-    OsRng.fill_bytes(&mut raw);
+    fill_random(&mut raw);
     STANDARD.encode(raw).trim_end_matches('=').to_owned()
 }
 
@@ -586,20 +585,20 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, LoginError> {
 /// CPU-bound, so it runs off the async executor.
 async fn normalize_private_key(raw: String) -> Result<String, LoginError> {
     tokio::task::spawn_blocking(move || {
-        use rsa::RsaPrivateKey;
+        use rsa::PrivateKey;
         use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, LineEnding};
         use rsa::pkcs8::DecodePrivateKey;
 
         let key = if raw.contains("-----BEGIN") {
-            RsaPrivateKey::from_pkcs1_pem(&raw)
-                .or_else(|_| RsaPrivateKey::from_pkcs8_pem(&raw))
+            PrivateKey::from_pkcs1_pem(&raw)
+                .or_else(|_| PrivateKey::from_pkcs8_pem(&raw))
                 .map_err(|_| LoginError::PrivateKey)?
         } else {
             let der = STANDARD
                 .decode(raw.trim())
                 .map_err(|_| LoginError::PrivateKey)?;
-            RsaPrivateKey::from_pkcs1_der(&der)
-                .or_else(|_| RsaPrivateKey::from_pkcs8_der(&der))
+            PrivateKey::from_pkcs1_der(&der)
+                .or_else(|_| PrivateKey::from_pkcs8_der(&der))
                 .map_err(|_| LoginError::PrivateKey)?
         };
         key.to_pkcs1_pem(LineEnding::LF)

@@ -25,7 +25,7 @@ internally consistent set; signatures themselves are deterministic
 
 Usage:
     python3 -m venv scripts/.venv
-    scripts/.venv/bin/pip install audible==0.10.0
+    scripts/.venv/bin/pip install audible==0.13.1
     scripts/.venv/bin/python scripts/gen_fixtures.py
 """
 
@@ -39,6 +39,8 @@ from pathlib import Path
 
 try:
     import rsa
+    import rsa.key
+    import rsa.prime
 
     import audible
     import audible.auth
@@ -47,7 +49,7 @@ except ImportError as exc:
         f"missing dependency: {exc}\n"
         "Create a venv and install the reference implementation first:\n"
         "  python3 -m venv scripts/.venv\n"
-        "  scripts/.venv/bin/pip install audible==0.10.0\n"
+        "  scripts/.venv/bin/pip install audible==0.13.1\n"
         "  scripts/.venv/bin/python scripts/gen_fixtures.py"
     )
 
@@ -264,11 +266,35 @@ def gen_voucher_fixture() -> None:
     print(f"wrote {path}")
 
 
+def new_private_key(bits: int = 2048) -> rsa.PrivateKey:
+    """Make a throwaway RSA key whose two primes have the same size.
+
+    ``rsa.newkeys`` is not used: it makes primes of unequal size on purpose
+    (1088 and 960 bits for a 2048-bit key). The device keys seen from real
+    registrations have two 1024-bit primes, and the ``rsa`` crate refuses a
+    key with a prime larger than half the modulus. The fixtures use the
+    shape of a real key.
+    """
+    half = bits // 2
+    while True:
+        p = rsa.prime.getprime(half)
+        q = rsa.prime.getprime(half)
+        n = p * q
+        if p == q or n.bit_length() != bits:
+            continue
+        try:
+            e, d = rsa.key.calculate_keys(p, q)
+        except ValueError:  # the public exponent divides (p - 1) * (q - 1)
+            continue
+        return rsa.PrivateKey(n, e, d, max(p, q), min(p, q))
+
+
 def main() -> None:
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
 
     print("generating throwaway RSA-2048 keypair ...")
-    _, private_key = rsa.newkeys(2048)
+    private_key = new_private_key()
+    assert private_key.p.bit_length() == private_key.q.bit_length() == 1024
     private_key_pem = private_key.save_pkcs1().decode("utf-8")
     adp_token = fake_adp_token()
 
