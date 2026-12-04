@@ -195,23 +195,43 @@ impl FairPlayBridge {
         };
 
         if !output.status.success() {
-            bail!("the FairPlay helper failed: {}", helper_error(&output.stderr));
+            bail!("{}", helper_failure(output.status.code(), &output.stderr));
         }
         serde_json::from_slice(&output.stdout)
             .context("the FairPlay helper returned an unexpected response")
     }
 }
 
-/// The helper's `{"error": …}` message, else a generic note. Never the raw
-/// bytes — they could carry a path or other detail.
-fn helper_error(stderr: &[u8]) -> String {
+/// The message for a helper call that exited non-zero. Prefers the helper's
+/// own `{"error": …}` line. When there is none, a shell that could not start
+/// the configured command (exit 126/127 on Unix, 9009 on Windows) is pointed
+/// back at that command, since a command that is not runnable is the likely
+/// cause; any other exit gets a plain note with the code. The raw stderr is
+/// never included — it could carry a path or other detail.
+fn helper_failure(code: Option<i32>, stderr: &[u8]) -> String {
+    if let Some(message) = helper_error(stderr) {
+        return format!("the FairPlay helper failed: {message}");
+    }
+    match code {
+        Some(code @ (126 | 127 | 9009)) => format!(
+            "the FairPlay helper command could not be started (exit {code}); \
+             check that it is a runnable command \
+             (set it with `account fairplay set <COMMAND>`)"
+        ),
+        Some(code) => format!("the FairPlay helper failed (exit {code})"),
+        None => "the FairPlay helper failed (terminated by a signal)".to_owned(),
+    }
+}
+
+/// The helper's own `{"error": …}` message, if its stderr carries one.
+fn helper_error(stderr: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct HelperError {
         error: String,
     }
     serde_json::from_slice::<HelperError>(stderr)
+        .ok()
         .map(|parsed| parsed.error)
-        .unwrap_or_else(|_| "no error detail".to_owned())
 }
 
 #[cfg(test)]
@@ -219,12 +239,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_error_prefers_the_json_message() {
-        assert_eq!(helper_error(br#"{"error": "bad input"}"#), "bad input");
-        // A non-JSON stderr never reaches the message.
+    fn helper_failure_prefers_the_json_message() {
         assert_eq!(
-            helper_error(b"some non-JSON diagnostic\n  ..."),
-            "no error detail"
+            helper_failure(Some(1), br#"{"error": "bad input"}"#),
+            "the FairPlay helper failed: bad input"
+        );
+    }
+
+    #[test]
+    fn helper_failure_points_at_the_command_when_it_cannot_start() {
+        // A shell that cannot start the command exits 126/127 (Unix) or 9009
+        // (Windows); its stderr is the shell's own text, not the helper's JSON.
+        for code in [126, 127, 9009] {
+            let message = helper_failure(Some(code), b"shell complaint about the command");
+            assert!(message.contains("could not be started"), "{message}");
+            assert!(message.contains("account fairplay set <COMMAND>"), "{message}");
+            // The raw stderr is never echoed — it could carry a path.
+            assert!(!message.contains("shell complaint"), "{message}");
+        }
+    }
+
+    #[test]
+    fn helper_failure_falls_back_to_the_exit_code() {
+        // Non-JSON stderr from a helper that started but then failed.
+        assert_eq!(
+            helper_failure(Some(2), b"some diagnostic the helper printed"),
+            "the FairPlay helper failed (exit 2)"
+        );
+        assert_eq!(
+            helper_failure(None, b""),
+            "the FairPlay helper failed (terminated by a signal)"
         );
     }
 
