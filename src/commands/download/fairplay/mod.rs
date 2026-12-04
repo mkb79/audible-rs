@@ -8,7 +8,7 @@
 //! is checked against the media before the download is published, so a file
 //! that does not belong to the license is never kept.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
 use indicatif::MultiProgress;
@@ -23,6 +23,7 @@ use crate::downloader::{
 use crate::naming::{artifact_suffix, join_relative, sidecar_path};
 use crate::widevine::cenc;
 
+use super::decrypt::Tool;
 use bridge::FairPlayBridge;
 
 pub(crate) mod bridge;
@@ -124,9 +125,10 @@ fn fallback_format(spatial: bool, xhe: bool) -> String {
 }
 
 /// The full FairPlay audio path for one title: license → HLS walk → content
-/// key (+ `.fpkey` sidecar) → encrypted CBCS download (resumable) → DB record.
-/// Mirrors the Widevine variant model: the encrypted media is
-/// `(audio, original)`. The lossless decrypt is a separate step.
+/// key (+ `.fpkey` sidecar) → encrypted CBCS download (resumable) → DB record,
+/// and with `decrypt` a lossless `.m4b` in the same lock. Mirrors the Widevine
+/// variant model: the encrypted media is `(audio, original)`, the playable file
+/// `(audio, decrypted)`.
 ///
 /// Returns the written `(kind, path)` pairs and the companion `pdf_url` the
 /// grant carried (if any), so the caller's PDF target can fetch it.
@@ -144,6 +146,8 @@ pub(super) async fn download_audio_fairplay(
     base: &str,
     force: bool,
     no_db_write: bool,
+    decrypt: Option<&Tool>,
+    keep_source: bool,
     mp: Option<&MultiProgress>,
 ) -> Result<(Vec<(String, String)>, Option<String>)> {
     // 1. license -> grant (server certificate, HLS master URL, metadata).
@@ -261,11 +265,160 @@ pub(super) async fn download_audio_fairplay(
             no_db_write,
         )
         .await?;
-        Ok::<_, anyhow::Error>(vec![("audio".to_string(), enc_dest.display().to_string())])
+
+        let mut written = vec![("audio".to_string(), enc_dest.display().to_string())];
+        // --decrypt: turn the encrypted original into a playable `.m4b` with the
+        // key already in hand, in this same lock (mirrors the Widevine path).
+        if let Some(tool) = decrypt {
+            let (out, source_removed) = decrypt_to_m4b(
+                ctx,
+                marketplace,
+                tool,
+                asin,
+                &enc_dest,
+                &fpkey_path,
+                &key,
+                &format,
+                &request_kind,
+                keep_source,
+                no_db_write,
+            )
+            .await?;
+            // A removed source leaves only the playable file in the summary.
+            if source_removed {
+                written.clear();
+            }
+            written.push(("decrypted".to_string(), out.display().to_string()));
+        }
+        Ok::<_, anyhow::Error>(written)
     })
     .await?;
 
     Ok((written, pdf_url))
+}
+
+/// Decrypts a FairPlay `.fpcenc` to a lossless `.m4b` and settles it: records
+/// the playable file, and (unless `keep_source`) removes the encrypted source
+/// with its key sidecar and drops the now-obsolete original record. The key id
+/// comes from the media (aaxclean-cli wants it); ffmpeg reads the scheme and
+/// IVs from the file. Returns the output path and whether the source was
+/// removed.
+#[allow(clippy::too_many_arguments)]
+async fn decrypt_to_m4b(
+    ctx: &Ctx,
+    marketplace: &str,
+    tool: &Tool,
+    asin: &str,
+    enc: &Path,
+    fpkey_path: &Path,
+    key: &[u8],
+    format: &str,
+    request_kind: &str,
+    keep_source: bool,
+    no_db_write: bool,
+) -> Result<(PathBuf, bool)> {
+    let kid = cenc::file_track_kid(enc)
+        .with_context(|| format!("reading {}", enc.display()))?
+        .with_context(|| format!("reading the audio track of {}", enc.display()))?;
+    let out = enc.with_extension("m4b");
+    eprintln!("decrypting {} with {} …", enc.display(), tool.label());
+    super::decrypt::run_cenc(tool, enc, &hex::encode(kid), &hex::encode(key), &out)
+        .await
+        .with_context(|| format!("decrypting {}", enc.display()))?;
+    let source_removed = super::decrypt::settle_decrypted(&super::decrypt::Decrypted {
+        ctx,
+        marketplace,
+        asin,
+        source: enc,
+        sidecar: fpkey_path,
+        out: &out,
+        format,
+        request_kind,
+        keep_source,
+        no_db_write,
+    })
+    .await?;
+    Ok((out, source_removed))
+}
+
+/// `--decrypt` for a recorded FairPlay original this run did not download: the
+/// `.fpcenc` and its `.fpkey` sidecar are on disk, so it is decrypted locally —
+/// no grant, no license, no helper. Skips when this format is already
+/// decrypted (unless forced), and leaves a file that lost its recorded size
+/// alone (decrypting a shortened book would record it as the whole one).
+///
+/// Returns what [`super::decrypt::decrypt_item`] returns.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn decrypt_recorded(
+    ctx: &Ctx,
+    marketplace: &str,
+    tool: &Tool,
+    asin: &str,
+    enc: &Path,
+    lock_dir: &Path,
+    format: &str,
+    request_kind: &str,
+    recorded_size: Option<u64>,
+    keep_source: bool,
+    force: bool,
+    no_db_write: bool,
+) -> Result<Option<((String, String), bool)>> {
+    let Some(fpkey_path) = sidecar_path(enc) else {
+        return Ok(None);
+    };
+    with_target_lock(lock_dir, enc, || async {
+        if !force
+            && !no_db_write
+            && super::decrypt::decrypted_recorded(ctx, marketplace, asin, format).await?
+        {
+            eprintln!("{asin}: skipping decrypt — {format} already decrypted (use --force)");
+            return Ok(None);
+        }
+        let Some(stored) = read_fpkey(&fpkey_path) else {
+            let state = if fpkey_path.exists() {
+                "is damaged"
+            } else {
+                "is missing"
+            };
+            eprintln!(
+                "{asin}: cannot decrypt {} — the key sidecar at {} {state} \
+                 (re-fetch with `audible download --fairplay --force`)",
+                enc.display(),
+                fpkey_path.display()
+            );
+            return Ok(None);
+        };
+        let on_disk = std::fs::metadata(enc).ok().map(|meta| meta.len());
+        if let (Some(recorded), Some(on_disk)) = (recorded_size, on_disk)
+            && recorded != on_disk
+        {
+            eprintln!(
+                "{asin}: cannot decrypt {} — it has {on_disk} bytes, the download was \
+                 recorded with {recorded}; download the title again with --force",
+                enc.display()
+            );
+            return Ok(None);
+        }
+        let (out, source_removed) = decrypt_to_m4b(
+            ctx,
+            marketplace,
+            tool,
+            asin,
+            enc,
+            &fpkey_path,
+            &stored.key,
+            format,
+            request_kind,
+            keep_source,
+            no_db_write,
+        )
+        .await?;
+        Ok(Some((
+            ("decrypted".to_owned(), out.display().to_string()),
+            source_removed,
+        )))
+    })
+    .await
 }
 
 #[cfg(test)]

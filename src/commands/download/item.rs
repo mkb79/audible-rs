@@ -250,6 +250,8 @@ pub(super) async fn download_one(
                     &base,
                     plan.force,
                     plan.no_db_write,
+                    plan.decrypt,
+                    plan.keep_source,
                     plan.mp,
                 )
                 .await?;
@@ -378,8 +380,11 @@ pub(super) async fn download_one(
     // was skipped — the step decrypts the recorded original: an aaxc, or a
     // Widevine `.cenc` with its key sidecar. That is also what regenerates a
     // file after a key repair dropped its record.
+    // Both the Widevine and FairPlay paths decrypt inline (with the content
+    // key), so this step is skipped when one of them downloaded audio this run.
     let widevine_ran = widevine_audio && targets.contains(&Artifact::Audio);
-    if let Some(tool) = plan.decrypt.filter(|_| !widevine_ran) {
+    let fairplay_ran = fairplay_audio && targets.contains(&Artifact::Audio);
+    if let Some(tool) = plan.decrypt.filter(|_| !widevine_ran && !fairplay_ran) {
         let audio_format = license
             .as_ref()
             .map(|l| l.content_format.clone().unwrap_or_default());
