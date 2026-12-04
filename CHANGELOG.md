@@ -9,6 +9,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 This file is generated from the commit history by [git-cliff](https://git-cliff.org)
 — do not edit it by hand (see `cliff.toml`).
 
+## [0.1.0-alpha.12](https://github.com/mkb79/audible-rs/compare/v0.1.0-alpha.11..v0.1.0-alpha.12) - 2026-12-04
+
+### Added
+
+- *download*: FairPlay download path (`--fairplay`) via an external licensing helper, decrypted to m4b ([#168](https://github.com/mkb79/audible-rs/pull/168)) ([ca51d80](https://github.com/mkb79/audible-rs/commit/ca51d802291299cdc7e8abfff5c8c2ff384fb3be))
+
+### Fixed
+
+- *account*: End the run on Windows when a stuck password_command is given up on ([#167](https://github.com/mkb79/audible-rs/pull/167)) ([77c32ba](https://github.com/mkb79/audible-rs/commit/77c32bac00d5035ee55bc07542351a636a476dee))
+- *account*: Run a password_command with double quotes as written on Windows ([#166](https://github.com/mkb79/audible-rs/pull/166)) ([90fd390](https://github.com/mkb79/audible-rs/commit/90fd3901e55e652553fe965db9385b15d6fb83c6))
+- *account*: Stop waiting for a stuck password_command when no terminal is attached ([#112](https://github.com/mkb79/audible-rs/pull/112)) ([3b02d08](https://github.com/mkb79/audible-rs/commit/3b02d082a3576487528231878c71ad0b67b823fb))
+- *account*: Name a working command when the passwords entry is missing or the auth file is unencrypted ([#165](https://github.com/mkb79/audible-rs/pull/165)) ([ce87734](https://github.com/mkb79/audible-rs/commit/ce877345a5babf7bc67b701f96359f3280796a73))
+
 ## [0.1.0-alpha.11](https://github.com/mkb79/audible-rs/compare/v0.1.0-alpha.10..v0.1.0-alpha.11) - 2026-12-02
 
 ### Fixed
