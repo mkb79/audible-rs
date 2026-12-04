@@ -32,8 +32,9 @@ use manage::{
     marketplaces_remove, marketplaces_set_default, remove, rename, set_default, unlock,
 };
 use material::{
-    activation_bytes, cookies_refresh, cookies_remove, cookies_status, parse_activation_method,
-    fairplay_set, token_refresh, token_remove, token_status, widevine_fetch, widevine_set,
+    activation_bytes, cookies_refresh, cookies_remove, cookies_status, fairplay_set,
+    parse_activation_method, token_refresh, token_remove, token_status, widevine_fetch,
+    widevine_set,
 };
 use password::{password_remove, password_set, password_source};
 use status::status;

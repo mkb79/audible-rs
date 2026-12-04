@@ -253,7 +253,10 @@ mod tests {
         for code in [126, 127, 9009] {
             let message = helper_failure(Some(code), b"shell complaint about the command");
             assert!(message.contains("could not be started"), "{message}");
-            assert!(message.contains("account fairplay set <COMMAND>"), "{message}");
+            assert!(
+                message.contains("account fairplay set <COMMAND>"),
+                "{message}"
+            );
             // The raw stderr is never echoed — it could carry a path.
             assert!(!message.contains("shell complaint"), "{message}");
         }

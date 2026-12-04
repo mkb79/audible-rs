@@ -46,10 +46,10 @@ use crate::downloader::{
 use crate::output::Output;
 
 mod decrypt;
+pub(crate) mod fairplay;
 mod info;
 mod orphans;
 mod reorganize;
-pub(crate) mod fairplay;
 pub(crate) mod request_kind;
 pub(crate) mod widevine;
 

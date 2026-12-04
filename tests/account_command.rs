@@ -42,8 +42,7 @@ async fn seed_account(dir: &std::path::Path, name: &str) {
 /// test can exercise the device-type gates (`account fairplay set` needs an
 /// iPhone registration, mirroring `account widevine`'s Android gate).
 async fn seed_with_device(dir: &std::path::Path, name: &str, device_type: &str) {
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&fixture("legacy_plain.json")).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_slice(&fixture("legacy_plain.json")).unwrap();
     doc["device_info"]["device_type"] = serde_json::Value::String(device_type.to_owned());
     let legacy = dir.join(format!("input-{name}.json"));
     std::fs::write(&legacy, serde_json::to_vec(&doc).unwrap()).unwrap();

@@ -82,7 +82,11 @@ async fn fetch_playlist(url: &str, host: &str, expiry: &Expiry) -> Result<(Strin
     }
     let mut body = Vec::new();
     while (body.len() as u64) <= MAX_PLAYLIST {
-        match response.chunk().await.map_err(reqwest::Error::without_url)? {
+        match response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             Some(chunk) => body.extend_from_slice(&chunk),
             None => break,
         }
@@ -99,7 +103,8 @@ async fn fetch_playlist(url: &str, host: &str, expiry: &Expiry) -> Result<(Strin
 
 /// Whether `text` is a media playlist (it carries an `#EXT-X-MAP`).
 fn is_media_playlist(text: &str) -> bool {
-    text.lines().any(|line| line.trim_start().starts_with("#EXT-X-MAP:"))
+    text.lines()
+        .any(|line| line.trim_start().starts_with("#EXT-X-MAP:"))
 }
 
 /// A master/pointer playlist that holds exactly one media URI → that URI
@@ -156,7 +161,9 @@ fn parse_media(text: &str, base: &Url, host: &str) -> Result<FairPlayStream> {
 
     let mut map_uri = attr(maps[0], "URI").ok_or_else(|| anyhow!("missing MAP URI"))?;
     // Resolve an `#EXT-X-DEFINE` substitution (`{$name}`).
-    if let Some(name) = map_uri.strip_prefix("{$").and_then(|rest| rest.strip_suffix('}'))
+    if let Some(name) = map_uri
+        .strip_prefix("{$")
+        .and_then(|rest| rest.strip_suffix('}'))
         && let Some(value) = definition(&lines, name)
     {
         map_uri = value;
@@ -311,7 +318,10 @@ mod tests {
             "#EXT-X-ENDLIST\n",
         );
         let error = parse_media(text, &base(), "cdn.example.com").unwrap_err();
-        assert!(error.to_string().contains("one FairPlay content id"), "{error}");
+        assert!(
+            error.to_string().contains("one FairPlay content id"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -323,12 +333,18 @@ mod tests {
             "#EXT-X-ENDLIST\n",
         );
         let error = parse_media(text, &base(), "cdn.example.com").unwrap_err();
-        assert!(error.to_string().contains("left the signed host"), "{error}");
+        assert!(
+            error.to_string().contains("left the signed host"),
+            "{error}"
+        );
     }
 
     #[test]
     fn host_of_requires_https() {
-        assert_eq!(host_of("https://cdn.example.com/x").unwrap(), "cdn.example.com");
+        assert_eq!(
+            host_of("https://cdn.example.com/x").unwrap(),
+            "cdn.example.com"
+        );
         assert!(host_of("http://cdn.example.com/x").is_err());
         assert!(host_of("not a url").is_err());
     }
@@ -340,8 +356,8 @@ mod tests {
         assert!(same_host("http://cdn.example.com/y", "cdn.example.com").is_err());
         // The signed host is a path segment of real URLs; the error carries
         // only the generic message, never the URL.
-        let error = same_host("https://evil.example.net/secret-token/y", "cdn.example.com")
-            .unwrap_err();
+        let error =
+            same_host("https://evil.example.net/secret-token/y", "cdn.example.com").unwrap_err();
         assert!(!error.to_string().contains("secret-token"), "{error}");
     }
 }

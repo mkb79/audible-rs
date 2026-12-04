@@ -794,7 +794,10 @@ mod tests {
         });
         let grant = parse_fairplay_grant(&payload, "B01234567X").unwrap();
         assert_eq!(grant.certificate, "Y2VydA==");
-        assert_eq!(grant.master_url, "https://cdn.example.com/signed/master.m3u8");
+        assert_eq!(
+            grant.master_url,
+            "https://cdn.example.com/signed/master.m3u8"
+        );
         assert_eq!(grant.license_id.as_deref(), Some("lid-1"));
         assert_eq!(grant.content_format.as_deref(), Some("AAC_44_128"));
         assert_eq!(grant.content_size, Some(123456));

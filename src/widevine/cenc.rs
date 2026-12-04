@@ -295,9 +295,7 @@ pub fn file_track_kid(path: &Path) -> std::io::Result<Result<[u8; 16], CencError
 }
 
 /// Reads the track's CBCS constant IV from the head of a local file.
-pub fn file_track_constant_iv(
-    path: &Path,
-) -> std::io::Result<Result<Option<[u8; 16]>, CencError>> {
+pub fn file_track_constant_iv(path: &Path) -> std::io::Result<Result<Option<[u8; 16]>, CencError>> {
     use std::io::Read as _;
     let mut prefix = Vec::new();
     std::fs::File::open(path)?

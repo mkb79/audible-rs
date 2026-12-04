@@ -17,9 +17,7 @@ use crate::api::client::Client;
 use crate::config::ctx::Ctx;
 use crate::downloader::cenc::{CencTransfer, stage, with_target_lock};
 use crate::downloader::expiry::Expiry;
-use crate::downloader::{
-    DownloadOutcome, Quality, request_fairplay_ckc, request_fairplay_license,
-};
+use crate::downloader::{DownloadOutcome, Quality, request_fairplay_ckc, request_fairplay_license};
 use crate::naming::{artifact_suffix, join_relative, sidecar_path};
 use crate::widevine::cenc;
 
@@ -171,8 +169,7 @@ pub(super) async fn download_audio_fairplay(
         dir,
         &format!("{base}{}", artifact_suffix("audio", &format, "fpcenc")),
     );
-    let fpkey_path =
-        sidecar_path(&enc_path).expect("a .fpcenc path always has a key-sidecar twin");
+    let fpkey_path = sidecar_path(&enc_path).expect("a .fpcenc path always has a key-sidecar twin");
 
     // 4. key, download and record — all under one destination lock.
     let identity = grant.identity();
@@ -184,9 +181,7 @@ pub(super) async fn download_audio_fairplay(
         // the challenge for the content id + grant certificate, exchange it at
         // `drmlicense` for the reply, and open that into the content key + IV.
         let (key, iv, reused) = match read_fpkey(&fpkey_path) {
-            Some(stored) if stored.content_id == stream.content_id => {
-                (stored.key, stored.iv, true)
-            }
+            Some(stored) if stored.content_id == stream.content_id => (stored.key, stored.iv, true),
             _ => {
                 // The registered device identifies the request to the helper.
                 let serial = client.device_serial().ok_or_else(|| {

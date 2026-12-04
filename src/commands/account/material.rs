@@ -328,7 +328,7 @@ pub(super) async fn fairplay_set(ctx: &Ctx, command: &str) -> Result<()> {
     }
     ensure_iphone(ctx).await?;
     set_fairplay_helper(ctx, &account, command)?;
-    eprintln!("set fairplay_helper for account {account}");
+    eprintln!("set fairplay_helper");
     Ok(())
 }
 

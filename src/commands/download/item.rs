@@ -504,9 +504,7 @@ async fn skip_already_downloaded(
                     .context("could not consult the download records (skip check)")?,
                 );
             }
-            if let Some((reason, record)) =
-                recorded_cenc_repair(&audio_records, repair_kinds)
-            {
+            if let Some((reason, record)) = recorded_cenc_repair(&audio_records, repair_kinds) {
                 eprintln!(
                     "{asin}: the recorded Widevine download needs repair ({}) — \
                      taking the Widevine path",
@@ -871,7 +869,13 @@ mod tests {
         // Widevine download — the cross-path invariant, end to end.
         assert!(skips(false, Quality::High), "widevine→fairplay at aac/high");
         // A different quality or codec is a different artifact — never skipped.
-        assert!(!skips(false, Quality::Normal), "aac/normal must not skip aac/high");
-        assert!(!skips(true, Quality::High), "xhe/high must not skip aac/high");
+        assert!(
+            !skips(false, Quality::Normal),
+            "aac/normal must not skip aac/high"
+        );
+        assert!(
+            !skips(true, Quality::High),
+            "xhe/high must not skip aac/high"
+        );
     }
 }
