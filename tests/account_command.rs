@@ -38,6 +38,29 @@ async fn seed_account(dir: &std::path::Path, name: &str) {
     .unwrap();
 }
 
+/// Seed a plain account whose registration `device_type` is overridden, so a
+/// test can exercise the device-type gates (`account fairplay set` needs an
+/// iPhone registration, mirroring `account widevine`'s Android gate).
+async fn seed_with_device(dir: &std::path::Path, name: &str, device_type: &str) {
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&fixture("legacy_plain.json")).unwrap();
+    doc["device_info"]["device_type"] = serde_json::Value::String(device_type.to_owned());
+    let legacy = dir.join(format!("input-{name}.json"));
+    std::fs::write(&legacy, serde_json::to_vec(&doc).unwrap()).unwrap();
+    run(
+        dir,
+        &[
+            "import",
+            legacy.to_str().unwrap(),
+            "--name",
+            name,
+            "--plain",
+        ],
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn list_runs_with_and_without_accounts() {
     let dir = tempfile::tempdir().unwrap();
@@ -362,4 +385,42 @@ fn login_sign_in_methods_parse_and_exclude_each_other() {
     assert!(parse(&["--password", "--audible-username"]).is_ok());
     let conflict = parse(&["--external", "--password"]).unwrap_err();
     assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+/// `account fairplay set` binds to an iPhone registration, mirroring
+/// `account widevine`'s Android gate (FairPlay is Apple DRM). The bundled
+/// `legacy_plain.json` fixture is an iPhone registration (A2CZJZGLK2JJVM), so
+/// the helper is accepted and stored.
+#[tokio::test]
+async fn fairplay_set_accepts_an_iphone_account() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_account(dir.path(), "iphone").await;
+
+    run(dir.path(), &["fairplay", "set", "helper build-and-open"])
+        .await
+        .expect("fairplay set must accept an iPhone-registered account");
+
+    let config = Config::load(&dir.path().join("config.toml")).unwrap();
+    assert_eq!(
+        config.accounts["iphone"].fairplay_helper.as_deref(),
+        Some("helper build-and-open"),
+    );
+}
+
+/// A non-iPhone registration (here Android, A10KISP2GWF0E4) is refused with a
+/// message that names the requirement, and nothing is written to the config.
+#[tokio::test]
+async fn fairplay_set_rejects_a_non_iphone_account() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_with_device(dir.path(), "android", "A10KISP2GWF0E4").await;
+
+    let error = run(dir.path(), &["fairplay", "set", "helper build-and-open"])
+        .await
+        .expect_err("fairplay set must reject a non-iPhone account")
+        .to_string();
+    assert!(error.contains("iPhone"), "unhelpful error: {error}");
+
+    // The gate runs before the write: the config keeps no helper.
+    let config = Config::load(&dir.path().join("config.toml")).unwrap();
+    assert!(config.accounts["android"].fairplay_helper.is_none());
 }

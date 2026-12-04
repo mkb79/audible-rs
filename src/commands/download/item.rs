@@ -821,4 +821,57 @@ mod tests {
             "[2/5] · audio 1 · cover 2 · chapter 1 · pdf 1 · decrypted 1 · failed 1"
         );
     }
+
+    /// Cross-path dedup: the audio skip is `downloaded_request_kinds` matched
+    /// against `request_kind::skip_equivalents` — the exact composition in
+    /// `skip_already_downloaded`. Here it runs against a real recorded row, so
+    /// a regression in the query (its `status`/`kind` filter) or in the skip
+    /// set surfaces: a Widevine download is recognised by a forced-FairPlay
+    /// request at the same codec+quality, and never at a different one.
+    #[tokio::test]
+    async fn a_recorded_download_dedups_across_paths_only_at_matching_codec_quality() {
+        use crate::downloader::Quality;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path().join("downloads_test.sqlite"), 5000)
+            .await
+            .unwrap();
+        db.record_download(
+            "de".to_owned(),
+            crate::db::DownloadRecord {
+                asin: "B0CROSS001".into(),
+                kind: "audio".into(),
+                acr: None,
+                content_format: "AAC_44_128".into(),
+                variant: "original".into(),
+                request_kind: "widevine-aac-high".into(),
+                version: None,
+                sku: None,
+                file_path: "/dl/book.AAC_44_128.m4a".into(),
+                file_size: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let recorded = db
+            .downloaded_request_kinds("B0CROSS001".to_owned(), "de".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(recorded, ["widevine-aac-high"]);
+
+        // The decision `skip_already_downloaded` makes for an Audio target.
+        let skips = |xhe, quality| {
+            recorded
+                .iter()
+                .any(|k| request_kind::skip_equivalents(xhe, quality).contains(k))
+        };
+
+        // A forced-FairPlay request at the same codec+quality dedups the
+        // Widevine download — the cross-path invariant, end to end.
+        assert!(skips(false, Quality::High), "widevine→fairplay at aac/high");
+        // A different quality or codec is a different artifact — never skipped.
+        assert!(!skips(false, Quality::Normal), "aac/normal must not skip aac/high");
+        assert!(!skips(true, Quality::High), "xhe/high must not skip aac/high");
+    }
 }
