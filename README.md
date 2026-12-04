@@ -251,7 +251,7 @@ Commands are grouped by noun; each has subcommands (`audible <noun>
 | Command | What it covers |
 | --- | --- |
 | `setup` | One-time interactive defaults. |
-| `account` | Sign in / import / logout, marketplaces, password, cookies, token, activation bytes, Widevine CDM, export. |
+| `account` | Sign in / import / logout, marketplaces, password, cookies, token, activation bytes, Widevine CDM, FairPlay helper, export. |
 | `settings` | Reusable settings bundles (download options, filename scheme, …). |
 | `config` | Get/set/unset raw configuration values. |
 | `library` | `sync`, `list` (with `--kind book,podcast,episode`), `search`, `episodes`, `export`, `changes`, `add`, `remove`. |
