@@ -381,7 +381,10 @@ impl super::Command for DownloadCommand {
             &marketplace,
             matches,
             &base_targets,
-            request_kind::candidates(force_fairplay, force_widevine, codec_xhe, quality),
+            // `--missing` treats a title as present when any DRM path already
+            // has it at the requested codec+quality (cross-path dedup), so a
+            // forced path does not re-fetch what another path downloaded.
+            request_kind::skip_equivalents(codec_xhe, quality),
             include_podcasts,
         )
         .await?;

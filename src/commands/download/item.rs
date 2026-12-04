@@ -125,17 +125,28 @@ pub(super) async fn download_one(
     // regardless of whether the file is still on disk (users routinely
     // decrypt and delete the .aaxc). Force re-downloads; --no-db-write
     // ignores the records entirely (the grab targets a different dir).
-    // The audio request-kind candidates feed both the record-based skip
-    // and the license-reuse lookup below.
+    // The narrow, path-specific candidates feed the license-reuse lookup
+    // below and the Widevine-repair check — what this run would request and
+    // decrypt. The record-based skip (and `--missing`) instead use the broad
+    // cross-path `skip_equivalents`, so a title already downloaded via one DRM
+    // path (aaxc, Widevine or FairPlay) is not re-fetched via another at the
+    // same codec+quality.
     let audio_candidates =
         request_kind::candidates(plan.fairplay, plan.widevine, plan.codec_xhe, plan.quality);
+    let skip_kinds = request_kind::skip_equivalents(plan.codec_xhe, plan.quality);
     // Set when a recorded Widevine original needs its key or file repaired
     // (issue #150): the audio target then stays and takes the Widevine path.
     let mut repair_widevine: Option<widevine::RecordedCenc> = None;
     if !plan.force && !plan.no_db_write {
-        repair_widevine =
-            skip_already_downloaded(ctx, plan.marketplace, asin, &mut targets, &audio_candidates)
-                .await?;
+        repair_widevine = skip_already_downloaded(
+            ctx,
+            plan.marketplace,
+            asin,
+            &mut targets,
+            &skip_kinds,
+            &audio_candidates,
+        )
+        .await?;
         // With --decrypt, fall through even when every download target is
         // already recorded — the decrypt step may still have work (AUD-97)
         // and brings its own format-aware skip. Without it, bulk re-runs
@@ -426,12 +437,18 @@ pub(super) async fn download_one(
 ///
 /// Returns the recorded Widevine original whose file/key pair has to be
 /// repaired — the audio target then stays.
+///
+/// `skip_kinds` is the broad cross-path set the audio skip matches against (a
+/// title present via any DRM path at the requested codec+quality is skipped);
+/// `repair_kinds` is the narrow, path-specific set for the Widevine-repair
+/// check (only a recorded original this run would itself produce is repaired).
 async fn skip_already_downloaded(
     ctx: &Ctx,
     marketplace: &str,
     asin: &str,
     targets: &mut BTreeSet<Artifact>,
-    audio_request_kinds: &[String],
+    skip_kinds: &[String],
+    repair_kinds: &[String],
 ) -> Result<Option<widevine::RecordedCenc>> {
     let db = ctx
         .open_library_db()
@@ -447,14 +464,15 @@ async fn skip_already_downloaded(
             continue;
         }
         let recorded = if matches!(target, Artifact::Audio) {
-            // Format-aware (AUD-93): skip only when a format the request could
-            // resolve to is already downloaded, so a different format/codec of
-            // the same title is not blocked (covers both variants).
+            // Format-aware (AUD-93) and cross-path: skip only when the title
+            // is already downloaded at the requested codec+quality via some
+            // DRM path, so a different codec/quality is not blocked while the
+            // same book under another path is not re-fetched.
             db.downloaded_request_kinds(asin.to_owned(), marketplace.to_owned())
                 .await
                 .context("could not consult the download records (skip check)")?
                 .iter()
-                .any(|k| audio_request_kinds.contains(k))
+                .any(|k| skip_kinds.contains(k))
         } else {
             // PDF has no format variants — the coarse (asin, kind) check fits.
             !db.download_files(
@@ -487,7 +505,7 @@ async fn skip_already_downloaded(
                 );
             }
             if let Some((reason, record)) =
-                recorded_cenc_repair(&audio_records, audio_request_kinds)
+                recorded_cenc_repair(&audio_records, repair_kinds)
             {
                 eprintln!(
                     "{asin}: the recorded Widevine download needs repair ({}) — \

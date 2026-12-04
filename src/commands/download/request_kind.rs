@@ -91,6 +91,32 @@ pub(super) fn candidates(
     kinds
 }
 
+/// The request_kinds that count as "already downloaded" for a request at this
+/// codec and quality, across *every* DRM path — so a title fetched via one
+/// path (aaxc, Widevine or FairPlay) is not fetched again via another when the
+/// codec and quality match. This is the skip and `--missing` test; it is
+/// deliberately broader than [`candidates`], which stays path-specific for
+/// what a run *requests*, records ([`resolved`]) and decrypts.
+///
+/// Codec and quality must match: an AAC download never satisfies an xHE
+/// request. `adrm` (aaxc) is AAC-LC, so it counts as `aac` but never as `xhe`.
+/// `mpeg` is always included — a title delivered only as mpeg has nothing else
+/// to fetch.
+pub(super) fn skip_equivalents(xhe: bool, quality: Quality) -> Vec<String> {
+    let codec = codec_tag(xhe);
+    let q = quality_tag(quality);
+    let mut kinds = vec![
+        format!("widevine-{codec}-{q}"),
+        format!("fairplay-{codec}-{q}"),
+    ];
+    if !xhe {
+        // aaxc is AAC-LC — it satisfies an AAC request at the same quality.
+        kinds.push(format!("adrm-{q}"));
+    }
+    kinds.push("mpeg".to_string());
+    kinds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +181,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn skip_equivalents_span_every_path_at_matching_codec_quality() {
+        // AAC request: aaxc, Widevine and FairPlay (all AAC) plus mpeg.
+        let aac = skip_equivalents(false, Quality::High);
+        assert!(aac.contains(&"adrm-high".to_string()), "{aac:?}");
+        assert!(aac.contains(&"widevine-aac-high".to_string()), "{aac:?}");
+        assert!(aac.contains(&"fairplay-aac-high".to_string()), "{aac:?}");
+        assert!(aac.contains(&"mpeg".to_string()), "{aac:?}");
+        // No cross-codec: xHE kinds never satisfy an AAC request.
+        assert!(!aac.iter().any(|k| k.contains("xhe")), "{aac:?}");
+
+        // xHE request: only the xHE paths plus mpeg; aaxc (AAC) does not count.
+        let xhe = skip_equivalents(true, Quality::Normal);
+        assert!(xhe.contains(&"widevine-xhe-normal".to_string()), "{xhe:?}");
+        assert!(xhe.contains(&"fairplay-xhe-normal".to_string()), "{xhe:?}");
+        assert!(xhe.contains(&"mpeg".to_string()), "{xhe:?}");
+        assert!(!xhe.iter().any(|k| k.starts_with("adrm")), "{xhe:?}");
+        assert!(!xhe.iter().any(|k| k.contains("aac")), "{xhe:?}");
+    }
+
+    /// A download resolved via one path is recognised by a request forcing
+    /// another, at matching codec+quality — the cross-path dedup invariant.
+    #[test]
+    fn a_download_via_one_path_is_recognised_across_paths() {
+        for q in [Quality::High, Quality::Normal] {
+            let aac = skip_equivalents(false, q);
+            assert!(aac.contains(&resolved(Grant::Widevine, false, q)));
+            assert!(aac.contains(&resolved(Grant::Fairplay, false, q)));
+            assert!(aac.contains(&resolved(Grant::Adrm, false, q)));
+            let xhe = skip_equivalents(true, q);
+            assert!(xhe.contains(&resolved(Grant::Widevine, true, q)));
+            assert!(xhe.contains(&resolved(Grant::Fairplay, true, q)));
+            // adrm (aaxc) is AAC, so it never covers an xHE request.
+            assert!(!xhe.contains(&resolved(Grant::Adrm, true, q)));
         }
     }
 
