@@ -223,14 +223,15 @@ pub(crate) fn artifact_suffix(kind: &str, content_format: &str, ext: &str) -> St
 
 /// The key/iv sidecar path for an `(audio, original)` file, derived from its
 /// extension: `.aaxc` → `.voucher` (AUD-11 key/iv), `.cenc` → `.wvkey` (AUD-56
-/// Widevine content key). A plain `.mp3` (Mpeg fallback / podcast) and every
-/// non-original artifact carry no sidecar → `None`. Used by both file-lifecycle
-/// commands (reorganize move, `--with-files` delete) so the secret sidecars
-/// never orphan (AUD-99).
+/// Widevine content key), `.fpcenc` → `.fpkey` (FairPlay content key/iv). A
+/// plain `.mp3` (Mpeg fallback / podcast) and every non-original artifact
+/// carry no sidecar → `None`. Used by both file-lifecycle commands (reorganize
+/// move, `--with-files` delete) so the secret sidecars never orphan (AUD-99).
 pub(crate) fn sidecar_path(file: &Path) -> Option<PathBuf> {
     match file.extension().and_then(|ext| ext.to_str()) {
         Some("aaxc") => Some(file.with_extension("voucher")),
         Some("cenc") => Some(file.with_extension("wvkey")),
+        Some("fpcenc") => Some(file.with_extension("fpkey")),
         _ => None,
     }
 }
@@ -818,6 +819,10 @@ mod tests {
         assert_eq!(
             sidecar_path(Path::new("/dl/Book.AAC_44_131.cenc")),
             Some(PathBuf::from("/dl/Book.AAC_44_131.wvkey"))
+        );
+        assert_eq!(
+            sidecar_path(Path::new("/dl/Book.AAC_44_128.fpcenc")),
+            Some(PathBuf::from("/dl/Book.AAC_44_128.fpkey"))
         );
         // Mpeg fallback / podcast mp3, the decrypted m4b, and non-audio
         // artifacts carry no sidecar.

@@ -1,5 +1,6 @@
 //! Per-account credential material: `cookies`, `token`,
-//! `activation-bytes` and the Widevine CDM (`widevine fetch|set`).
+//! `activation-bytes`, the Widevine CDM (`widevine fetch|set`) and the
+//! FairPlay licensing helper (`fairplay set`).
 
 use anyhow::{Result, bail};
 
@@ -242,6 +243,21 @@ async fn ensure_android(ctx: &Ctx) -> Result<Authenticator> {
     Ok(auth)
 }
 
+/// Loads the account's authenticator, refusing non-iPhone registrations —
+/// FairPlay licenses are only granted to an Apple device (the Apple-DRM
+/// counterpart to [`ensure_android`]).
+async fn ensure_iphone(ctx: &Ctx) -> Result<Authenticator> {
+    let auth = ctx.authenticator().await?;
+    let device_type = auth.device_type().unwrap_or("unknown");
+    if device_type != IPHONE_DEVICE_TYPE {
+        bail!(
+            "FairPlay needs an iPhone-registered device, but this account is registered as \
+             {device_type:?}. Register an iPhone device with `account login --device iphone`."
+        );
+    }
+    Ok(auth)
+}
+
 /// `account widevine fetch <URL>` — provision a CDM from a remote provider: sign
 /// a minimal `account/information` request, POST it to the endpoint, save the
 /// returned `.wvd` (0600) and point `widevine_cdm` at it.
@@ -295,6 +311,33 @@ fn set_widevine_cdm(ctx: &Ctx, account: &str, path: &std::path::Path) -> Result<
     let value = path.display().to_string();
     write::edit_file(&ctx.config_file(), |content| {
         write::set(content, &key, &value)
+    })?;
+    Ok(())
+}
+
+/// `account fairplay set <COMMAND>` — record the command that runs the
+/// external FairPlay licensing helper used by the FairPlay download path. The
+/// command is stored verbatim and later run through the shell. Refuses a
+/// non-iPhone account, since FairPlay licenses are only granted to an Apple
+/// device (as Widevine requires an Android one).
+pub(super) async fn fairplay_set(ctx: &Ctx, command: &str) -> Result<()> {
+    let account = ctx.account_name()?;
+    let command = command.trim();
+    if command.is_empty() {
+        bail!("the FairPlay helper command must not be empty");
+    }
+    ensure_iphone(ctx).await?;
+    set_fairplay_helper(ctx, &account, command)?;
+    eprintln!("set fairplay_helper");
+    Ok(())
+}
+
+/// Writes `accounts.<name>.fairplay_helper` into the config.
+fn set_fairplay_helper(ctx: &Ctx, account: &str, command: &str) -> Result<()> {
+    // Same raw-string rule as `set_widevine_cdm`: no pre-quoting.
+    let key = format!("accounts.{account}.fairplay_helper");
+    write::edit_file(&ctx.config_file(), |content| {
+        write::set(content, &key, command)
     })?;
     Ok(())
 }

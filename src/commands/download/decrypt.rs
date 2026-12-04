@@ -427,6 +427,26 @@ pub(super) async fn decrypt_item(
             )
             .await
         }
+        // A recorded FairPlay original that this run did not download: its key
+        // sidecar is on disk, so it is decrypted locally (this run's download
+        // decrypts inline instead).
+        Some("fpcenc") => {
+            super::fairplay::decrypt_recorded(
+                ctx,
+                marketplace,
+                tool,
+                asin,
+                &audio,
+                &super::download_lock_dir(ctx),
+                &format,
+                &request_kind,
+                recorded_size,
+                keep_source,
+                force,
+                no_db_write,
+            )
+            .await
+        }
         _ => Ok(None),
     }
 }

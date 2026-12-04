@@ -39,10 +39,14 @@ pub(super) struct DownloadPlan<'a> {
     pub(super) codec_xhe: bool,
     /// Request Dolby Atmos on the Widevine path (guarded by the CDM's L1 level).
     pub(super) spatial: bool,
+    /// Force the FairPlay path (`--fairplay`); never an automatic fallback.
+    pub(super) fairplay: bool,
     /// Catalog documents for titles the library does not hold (AUD-197).
     pub(super) external: &'a super::ExternalDocs,
     /// The account's loaded Widevine CDM (+ security level), if configured.
     pub(super) cdm: Option<&'a (crate::widevine::Cdm, u8)>,
+    /// The account's loaded FairPlay licensing helper, if configured.
+    pub(super) fp_bridge: Option<&'a super::fairplay::bridge::FairPlayBridge>,
     /// Where heavy (audio) transfers add their byte bar; `None` when no
     /// progress is shown (quiet / non-interactive).
     pub(super) mp: Option<&'a MultiProgress>,
@@ -121,16 +125,28 @@ pub(super) async fn download_one(
     // regardless of whether the file is still on disk (users routinely
     // decrypt and delete the .aaxc). Force re-downloads; --no-db-write
     // ignores the records entirely (the grab targets a different dir).
-    // The audio request-kind candidates feed both the record-based skip
-    // and the license-reuse lookup below.
-    let audio_candidates = request_kind::candidates(plan.widevine, plan.codec_xhe, plan.quality);
+    // The narrow, path-specific candidates feed the license-reuse lookup
+    // below and the Widevine-repair check — what this run would request and
+    // decrypt. The record-based skip (and `--missing`) instead use the broad
+    // cross-path `skip_equivalents`, so a title already downloaded via one DRM
+    // path (aaxc, Widevine or FairPlay) is not re-fetched via another at the
+    // same codec+quality.
+    let audio_candidates =
+        request_kind::candidates(plan.fairplay, plan.widevine, plan.codec_xhe, plan.quality);
+    let skip_kinds = request_kind::skip_equivalents(plan.codec_xhe, plan.quality);
     // Set when a recorded Widevine original needs its key or file repaired
     // (issue #150): the audio target then stays and takes the Widevine path.
     let mut repair_widevine: Option<widevine::RecordedCenc> = None;
     if !plan.force && !plan.no_db_write {
-        repair_widevine =
-            skip_already_downloaded(ctx, plan.marketplace, asin, &mut targets, &audio_candidates)
-                .await?;
+        repair_widevine = skip_already_downloaded(
+            ctx,
+            plan.marketplace,
+            asin,
+            &mut targets,
+            &skip_kinds,
+            &audio_candidates,
+        )
+        .await?;
         // With --decrypt, fall through even when every download target is
         // already recorded — the decrypt step may still have work (AUD-97)
         // and brings its own format-aware skip. Without it, bulk re-runs
@@ -145,7 +161,10 @@ pub(super) async fn download_one(
     // downloadable aaxc asset (aaxc licenserequest → 000307/acr:null — e.g. an
     // AYCL/Plus title Audible now serves via Widevine only) falls back to it,
     // which is what makes the aaxc attempt below the detection for it.
-    let mut widevine_audio = plan.widevine || repair_widevine.is_some();
+    // `--fairplay` forces the FairPlay path for audio; it is mutually
+    // exclusive with `--widevine` and is never an automatic fallback.
+    let fairplay_audio = plan.fairplay;
+    let mut widevine_audio = !fairplay_audio && (plan.widevine || repair_widevine.is_some());
 
     // A license only ever serves the aaxc audio download: PDFs load from the
     // companion-file URL without one (AUD-103), chapters and covers come from
@@ -164,6 +183,7 @@ pub(super) async fn download_one(
     // Both uses sit above it; a third one below would silently read the other
     // answer.
     let wants_aaxc_audio = !widevine_audio
+        && !fairplay_audio
         && targets
             .iter()
             .any(|target| matches!(target, Artifact::Audio));
@@ -221,6 +241,33 @@ pub(super) async fn download_one(
     let mut audio_request_kind = String::new();
     for target in &targets {
         match target {
+            Artifact::Audio if fairplay_audio => {
+                let bridge = plan.fp_bridge.context(
+                    "`--fairplay` needs a configured FairPlay licensing helper — set one \
+                     with `account fairplay set <COMMAND>`",
+                )?;
+                // The grant's pdf_url is intentionally unused: PDFs load via
+                // the companion-file URL (as on the Widevine path).
+                let (paths, _pdf_url) = fairplay::download_audio_fairplay(
+                    ctx,
+                    client,
+                    plan.marketplace,
+                    asin,
+                    plan.quality,
+                    plan.spatial,
+                    plan.codec_xhe,
+                    bridge,
+                    plan.dir,
+                    &base,
+                    plan.force,
+                    plan.no_db_write,
+                    plan.decrypt,
+                    plan.keep_source,
+                    plan.mp,
+                )
+                .await?;
+                written.extend(paths);
+            }
             Artifact::Audio if widevine_audio => {
                 let (cdm, security_level) = plan.cdm.context(
                     "this title is streaming-only and needs a Widevine CDM — configure one \
@@ -344,8 +391,11 @@ pub(super) async fn download_one(
     // was skipped — the step decrypts the recorded original: an aaxc, or a
     // Widevine `.cenc` with its key sidecar. That is also what regenerates a
     // file after a key repair dropped its record.
+    // Both the Widevine and FairPlay paths decrypt inline (with the content
+    // key), so this step is skipped when one of them downloaded audio this run.
     let widevine_ran = widevine_audio && targets.contains(&Artifact::Audio);
-    if let Some(tool) = plan.decrypt.filter(|_| !widevine_ran) {
+    let fairplay_ran = fairplay_audio && targets.contains(&Artifact::Audio);
+    if let Some(tool) = plan.decrypt.filter(|_| !widevine_ran && !fairplay_ran) {
         let audio_format = license
             .as_ref()
             .map(|l| l.content_format.clone().unwrap_or_default());
@@ -387,12 +437,18 @@ pub(super) async fn download_one(
 ///
 /// Returns the recorded Widevine original whose file/key pair has to be
 /// repaired — the audio target then stays.
+///
+/// `skip_kinds` is the broad cross-path set the audio skip matches against (a
+/// title present via any DRM path at the requested codec+quality is skipped);
+/// `repair_kinds` is the narrow, path-specific set for the Widevine-repair
+/// check (only a recorded original this run would itself produce is repaired).
 async fn skip_already_downloaded(
     ctx: &Ctx,
     marketplace: &str,
     asin: &str,
     targets: &mut BTreeSet<Artifact>,
-    audio_request_kinds: &[String],
+    skip_kinds: &[String],
+    repair_kinds: &[String],
 ) -> Result<Option<widevine::RecordedCenc>> {
     let db = ctx
         .open_library_db()
@@ -408,14 +464,15 @@ async fn skip_already_downloaded(
             continue;
         }
         let recorded = if matches!(target, Artifact::Audio) {
-            // Format-aware (AUD-93): skip only when a format the request could
-            // resolve to is already downloaded, so a different format/codec of
-            // the same title is not blocked (covers both variants).
+            // Format-aware (AUD-93) and cross-path: skip only when the title
+            // is already downloaded at the requested codec+quality via some
+            // DRM path, so a different codec/quality is not blocked while the
+            // same book under another path is not re-fetched.
             db.downloaded_request_kinds(asin.to_owned(), marketplace.to_owned())
                 .await
                 .context("could not consult the download records (skip check)")?
                 .iter()
-                .any(|k| audio_request_kinds.contains(k))
+                .any(|k| skip_kinds.contains(k))
         } else {
             // PDF has no format variants — the coarse (asin, kind) check fits.
             !db.download_files(
@@ -447,9 +504,7 @@ async fn skip_already_downloaded(
                     .context("could not consult the download records (skip check)")?,
                 );
             }
-            if let Some((reason, record)) =
-                recorded_cenc_repair(&audio_records, audio_request_kinds)
-            {
+            if let Some((reason, record)) = recorded_cenc_repair(&audio_records, repair_kinds) {
                 eprintln!(
                     "{asin}: the recorded Widevine download needs repair ({}) — \
                      taking the Widevine path",
@@ -762,6 +817,65 @@ mod tests {
         assert_eq!(
             summary_line(&c, 5),
             "[2/5] · audio 1 · cover 2 · chapter 1 · pdf 1 · decrypted 1 · failed 1"
+        );
+    }
+
+    /// Cross-path dedup: the audio skip is `downloaded_request_kinds` matched
+    /// against `request_kind::skip_equivalents` — the exact composition in
+    /// `skip_already_downloaded`. Here it runs against a real recorded row, so
+    /// a regression in the query (its `status`/`kind` filter) or in the skip
+    /// set surfaces: a Widevine download is recognised by a forced-FairPlay
+    /// request at the same codec+quality, and never at a different one.
+    #[tokio::test]
+    async fn a_recorded_download_dedups_across_paths_only_at_matching_codec_quality() {
+        use crate::downloader::Quality;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path().join("downloads_test.sqlite"), 5000)
+            .await
+            .unwrap();
+        db.record_download(
+            "de".to_owned(),
+            crate::db::DownloadRecord {
+                asin: "B0CROSS001".into(),
+                kind: "audio".into(),
+                acr: None,
+                content_format: "AAC_44_128".into(),
+                variant: "original".into(),
+                request_kind: "widevine-aac-high".into(),
+                version: None,
+                sku: None,
+                file_path: "/dl/book.AAC_44_128.m4a".into(),
+                file_size: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let recorded = db
+            .downloaded_request_kinds("B0CROSS001".to_owned(), "de".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(recorded, ["widevine-aac-high"]);
+
+        // The decision `skip_already_downloaded` makes for an Audio target.
+        let skips = |xhe, quality| {
+            recorded
+                .iter()
+                .any(|k| request_kind::skip_equivalents(xhe, quality).contains(k))
+        };
+
+        // A forced-FairPlay request at the same codec+quality dedups the
+        // Widevine download — the cross-path invariant, end to end.
+        assert!(skips(false, Quality::High), "widevine→fairplay at aac/high");
+        // A different quality or codec is a different artifact — never skipped.
+        assert!(
+            !skips(false, Quality::Normal),
+            "aac/normal must not skip aac/high"
+        );
+        assert!(
+            !skips(true, Quality::High),
+            "xhe/high must not skip aac/high"
         );
     }
 }
