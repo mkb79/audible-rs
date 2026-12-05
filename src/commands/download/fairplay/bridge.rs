@@ -205,7 +205,9 @@ impl FairPlaySession {
                 )?;
                 Ok(StartOutcome::Cached(key))
             }
-            _ => Err(anyhow!("the FairPlay helper returned an unexpected response")),
+            _ => Err(anyhow!(
+                "the FairPlay helper returned an unexpected response"
+            )),
         }
     }
 
@@ -217,7 +219,9 @@ impl FairPlaySession {
             .send("fairplay_license", json!({ "ckc": license }))
             .await?;
         if reply.message != "key_ready" {
-            return Err(anyhow!("the FairPlay helper returned an unexpected response"));
+            return Err(anyhow!(
+                "the FairPlay helper returned an unexpected response"
+            ));
         }
         open_key(
             reply.data,
@@ -311,7 +315,10 @@ fn map_bridge_error(err: BridgeError) -> anyhow::Error {
         BridgeError::Start(_) => anyhow!(not_runnable_message()),
         // The helper replied with something unusable, spoke an unsupported
         // version, or a genuine pipe I/O fault interrupted the exchange.
-        BridgeError::Io(_) | BridgeError::Protocol(_) | BridgeError::Version(_) | BridgeError::Closed => {
+        BridgeError::Io(_)
+        | BridgeError::Protocol(_)
+        | BridgeError::Version(_)
+        | BridgeError::Closed => {
             anyhow!("the FairPlay helper returned an unexpected response")
         }
     }
@@ -471,7 +478,10 @@ mod tests {
         };
         assert_eq!(challenge.message, "QUJD");
 
-        let fpkey = session.content_key("ckc-base64", "content-id").await.unwrap();
+        let fpkey = session
+            .content_key("ckc-base64", "content-id")
+            .await
+            .unwrap();
         assert_eq!(&*fpkey.key, &[0x0b; 16]);
         assert_eq!(fpkey.iv, [0x5a; 16]);
 

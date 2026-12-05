@@ -390,19 +390,30 @@ fn login_sign_in_methods_parse_and_exclude_each_other() {
 /// `account widevine`'s Android gate (FairPlay is Apple DRM). The bundled
 /// `legacy_plain.json` fixture is an iPhone registration (A2CZJZGLK2JJVM), so
 /// the helper is accepted and stored.
+///
+/// `set` also runs the FairPlay capability + version handshake before storing,
+/// so the command must answer it. A minimal cross-platform stand-in prints one
+/// `check_ok` line and exits; the transport tolerates a helper that replies
+/// without reading its request.
 #[tokio::test]
 async fn fairplay_set_accepts_an_iphone_account() {
     let dir = tempfile::tempdir().unwrap();
     seed_account(dir.path(), "iphone").await;
 
-    run(dir.path(), &["fairplay", "set", "helper build-and-open"])
+    let helper = if cfg!(windows) {
+        r#"echo {"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}"#
+    } else {
+        r#"printf '{"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}\n'"#
+    };
+
+    run(dir.path(), &["fairplay", "set", helper])
         .await
         .expect("fairplay set must accept an iPhone-registered account");
 
     let config = Config::load(&dir.path().join("config.toml")).unwrap();
     assert_eq!(
         config.accounts["iphone"].fairplay_helper.as_deref(),
-        Some("helper build-and-open"),
+        Some(helper),
     );
 }
 
