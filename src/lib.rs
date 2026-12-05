@@ -23,6 +23,7 @@ pub mod downloader;
 #[cfg(target_os = "macos")]
 pub mod fairplay;
 pub(crate) mod fsutil;
+pub mod helper;
 pub mod library_sync;
 pub mod output;
 pub mod plugins;
