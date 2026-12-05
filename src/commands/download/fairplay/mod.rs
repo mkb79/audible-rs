@@ -22,7 +22,7 @@ use crate::naming::{artifact_suffix, join_relative, sidecar_path};
 use crate::widevine::cenc;
 
 use super::decrypt::Tool;
-use bridge::FairPlayBridge;
+use bridge::{FairPlayBridge, StartOutcome};
 
 pub(crate) mod bridge;
 mod hls;
@@ -41,6 +41,19 @@ pub(super) fn load_bridge(ctx: &Ctx) -> Result<FairPlayBridge> {
         )
     })?;
     FairPlayBridge::new(command)
+}
+
+/// Verifies a FairPlay helper command at `account fairplay set`: start it, run
+/// the capability + version handshake, and close the session cleanly. Refuses a
+/// command that does not answer as a FairPlay helper of a supported contract
+/// version, so a misconfigured command is caught at set time rather than at the
+/// first download. Nothing about the helper is stored beyond the command itself.
+pub(crate) async fn check_helper(command: &str) -> Result<()> {
+    let bridge = FairPlayBridge::new(command)?;
+    let mut session = bridge.start().await?;
+    session.check().await?;
+    session.finish().await?;
+    Ok(())
 }
 
 /// A stored FairPlay key: the content key and IV, plus the content id it was
@@ -190,18 +203,39 @@ pub(super) async fn download_audio_fairplay(
                          `account login`"
                     )
                 })?;
-                let challenge = bridge
-                    .challenge(serial, &stream.content_id, &grant.certificate)
-                    .await?;
-                let reply = request_fairplay_ckc(
-                    client,
-                    marketplace,
-                    asin,
-                    &challenge.message,
-                    grant.license_id.as_deref(),
-                )
-                .await?;
-                let fpkey = bridge.content_key(&challenge, &reply).await?;
+                // One helper session carries the whole exchange: the helper
+                // keeps the per-title secrets in its own memory between messages.
+                // The session opens with the capability + version handshake,
+                // then asks the helper to begin. It answers either with an SPC to
+                // take online for the CKC — fetched here and opened on the same
+                // live session — or, when it advertised a cache and already holds
+                // this title's key, with the key itself, which skips the online
+                // exchange. Either way the session is closed cleanly, and the key
+                // is written to the sidecar below so the next run needs no helper.
+                let mut session = bridge.start().await?;
+                session.check().await?;
+                let fpkey = match session
+                    .fairplay_start(serial, &stream.content_id, &grant.certificate)
+                    .await?
+                {
+                    StartOutcome::Cached(fpkey) => {
+                        session.finish().await?;
+                        fpkey
+                    }
+                    StartOutcome::Challenge(challenge) => {
+                        let reply = request_fairplay_ckc(
+                            client,
+                            marketplace,
+                            asin,
+                            &challenge.message,
+                            grant.license_id.as_deref(),
+                        )
+                        .await?;
+                        let fpkey = session.content_key(&reply, &stream.content_id).await?;
+                        session.finish().await?;
+                        fpkey
+                    }
+                };
                 (fpkey.key, fpkey.iv, false)
             }
         };

@@ -317,7 +317,9 @@ fn set_widevine_cdm(ctx: &Ctx, account: &str, path: &std::path::Path) -> Result<
 
 /// `account fairplay set <COMMAND>` — record the command that runs the
 /// external FairPlay licensing helper used by the FairPlay download path. The
-/// command is stored verbatim and later run through the shell. Refuses a
+/// command is stored verbatim and later run through the shell. Before storing
+/// it, the command is run once and must answer the FairPlay capability + version
+/// handshake, so a wrong or incompatible helper is rejected here. Refuses a
 /// non-iPhone account, since FairPlay licenses are only granted to an Apple
 /// device (as Widevine requires an Android one).
 pub(super) async fn fairplay_set(ctx: &Ctx, command: &str) -> Result<()> {
@@ -327,6 +329,10 @@ pub(super) async fn fairplay_set(ctx: &Ctx, command: &str) -> Result<()> {
         bail!("the FairPlay helper command must not be empty");
     }
     ensure_iphone(ctx).await?;
+    // Verify the command answers the FairPlay handshake before storing it, so a
+    // wrong or incompatible helper is rejected now rather than at the first
+    // download. Nothing about the helper is persisted beyond the command itself.
+    crate::commands::download::fairplay::check_helper(command).await?;
     set_fairplay_helper(ctx, &account, command)?;
     eprintln!("set fairplay_helper");
     Ok(())

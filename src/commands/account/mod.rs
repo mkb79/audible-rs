@@ -427,8 +427,9 @@ impl super::Command for AccountCommand {
                                     .value_name("COMMAND")
                                     .help(
                                         "Command that runs the FairPlay licensing helper, run \
-                                         through the shell with a mode argument appended (like \
-                                         password_command)",
+                                         through the shell (one process per licensing session, no \
+                                         arguments appended). It is run once now and must answer \
+                                         the FairPlay handshake before it is stored.",
                                     ),
                             ),
                     ),
