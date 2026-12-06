@@ -659,6 +659,7 @@ mod password_tests {
             default_settings: None,
             widevine_cdm: None,
             fairplay_helper: None,
+            widevine_helper: None,
         }
     }
 

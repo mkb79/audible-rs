@@ -129,6 +129,13 @@ pub struct Account {
     /// appended, like `password_command`. Set by `account fairplay set`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fairplay_helper: Option<String>,
+    /// Command that runs the account's external Widevine licensing helper, for
+    /// the Widevine/DASH download path — an alternative to a local `.wvd` CDM
+    /// (`widevine_cdm`). An account configures at most one of the two. Run
+    /// through the shell with no argument appended. Set by
+    /// `account widevine set --helper`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widevine_helper: Option<String>,
 }
 
 /// `[settings.<name>]` — a reusable bundle of per-value options, bound to
@@ -583,6 +590,7 @@ mod tests {
                 default_settings: None,
                 widevine_cdm: None,
                 fairplay_helper: None,
+                widevine_helper: None,
             },
         );
         let err = config.validate().unwrap_err().to_string();

@@ -263,6 +263,7 @@ async fn ensure_iphone(ctx: &Ctx) -> Result<Authenticator> {
 /// returned `.wvd` (0600) and point `widevine_cdm` at it.
 pub(super) async fn widevine_fetch(ctx: &Ctx, url: &str) -> Result<()> {
     let account = ctx.account_name()?;
+    ensure_no_widevine_helper(ctx)?;
     let auth = ensure_android(ctx).await?;
     let signer = auth
         .signer()
@@ -295,6 +296,7 @@ pub(super) async fn widevine_fetch(ctx: &Ctx, url: &str) -> Result<()> {
 /// `account widevine set <PATH>` — use an existing `.wvd` (BYO).
 pub(super) async fn widevine_set(ctx: &Ctx, path: &str) -> Result<()> {
     let account = ctx.account_name()?;
+    ensure_no_widevine_helper(ctx)?;
     ensure_android(ctx).await?;
     let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
     crate::widevine::Device::from_wvd(&bytes).context("not a valid .wvd file")?;
@@ -345,6 +347,100 @@ fn set_fairplay_helper(ctx: &Ctx, account: &str, command: &str) -> Result<()> {
     write::edit_file(&ctx.config_file(), |content| {
         write::set(content, &key, command)
     })?;
+    Ok(())
+}
+
+/// `account widevine set --helper <COMMAND>` — record the command that runs the
+/// external Widevine licensing helper, the Widevine/DASH key source as an
+/// alternative to a local `.wvd` CDM. The command is stored verbatim and later
+/// run through the shell. Before storing it, the command is run once and must
+/// answer the Widevine capability + version handshake, so a wrong or
+/// incompatible helper is rejected here rather than at the first download.
+/// Needs an Android-registered account, like the CDM: the authenticated
+/// Widevine `drmlicense` request Rust makes is only granted to an Android
+/// device. An account configures at most one Widevine key source, so this
+/// refuses when a `.wvd` CDM is already set — nothing on disk is touched.
+pub(super) async fn widevine_set_helper(ctx: &Ctx, command: &str) -> Result<()> {
+    let account = ctx.account_name()?;
+    let command = command.trim();
+    if command.is_empty() {
+        bail!("the Widevine helper command must not be empty");
+    }
+    // Refuse the conflict before any authenticated work, as the CDM setter does:
+    // the source is a CDM *or* a helper, never both.
+    if ctx.account()?.widevine_cdm.is_some() {
+        bail!(
+            "this account already has a Widevine CDM (.wvd) configured — remove it first \
+             with `account widevine remove`, then set the helper (nothing was changed)"
+        );
+    }
+    ensure_android(ctx).await?;
+    // Verify the command answers the Widevine handshake before storing it.
+    // Nothing about the helper is persisted beyond the command itself.
+    crate::commands::download::widevine::check_helper(command).await?;
+    set_widevine_helper(ctx, &account, command)?;
+    eprintln!("set widevine_helper");
+    Ok(())
+}
+
+/// Writes `accounts.<name>.widevine_helper` into the config.
+fn set_widevine_helper(ctx: &Ctx, account: &str, command: &str) -> Result<()> {
+    // Same raw-string rule as `set_widevine_cdm`: no pre-quoting.
+    let key = format!("accounts.{account}.widevine_helper");
+    write::edit_file(&ctx.config_file(), |content| {
+        write::set(content, &key, command)
+    })?;
+    Ok(())
+}
+
+/// The Widevine key source is a CDM *or* a helper, never both. Refuse to set a
+/// `.wvd` CDM while a helper is configured — the user removes it first, so a
+/// configured source is never silently replaced.
+fn ensure_no_widevine_helper(ctx: &Ctx) -> Result<()> {
+    if ctx.account()?.widevine_helper.is_some() {
+        bail!(
+            "this account already has a Widevine licensing helper configured — remove it \
+             first with `account widevine remove`, then set the CDM (nothing was changed)"
+        );
+    }
+    Ok(())
+}
+
+/// `account widevine remove` — clear the account's Widevine key source from the
+/// config (`widevine_cdm` or `widevine_helper`). Config-only: any `.wvd` file on
+/// disk is left in place so it can be reused later. This is the deliberate step
+/// for switching between a CDM and a helper.
+pub(super) async fn widevine_remove(ctx: &Ctx) -> Result<()> {
+    let account = ctx.account_name()?;
+    let (had_cdm, had_helper) = {
+        let acc = ctx.account()?;
+        (acc.widevine_cdm.is_some(), acc.widevine_helper.is_some())
+    };
+    if !had_cdm && !had_helper {
+        eprintln!("no Widevine key source was configured — nothing to remove");
+        return Ok(());
+    }
+    let mut removed = Vec::new();
+    if had_cdm {
+        unset_account_key(ctx, &account, "widevine_cdm")?;
+        removed.push("widevine_cdm");
+    }
+    if had_helper {
+        unset_account_key(ctx, &account, "widevine_helper")?;
+        removed.push("widevine_helper");
+    }
+    eprintln!(
+        "removed {} (any .wvd file on disk was left in place)",
+        removed.join(" and ")
+    );
+    Ok(())
+}
+
+/// Unsets `accounts.<name>.<field>` in the config. Only call it for a key that
+/// is set — `write::unset` fails on an absent key.
+fn unset_account_key(ctx: &Ctx, account: &str, field: &str) -> Result<()> {
+    let key = format!("accounts.{account}.{field}");
+    write::edit_file(&ctx.config_file(), |content| write::unset(content, &key))?;
     Ok(())
 }
 

@@ -9,6 +9,13 @@
 #[error("malformed PSSH box")]
 pub struct PsshError;
 
+/// Whether `bytes` begins a PSSH box: a `pssh` fourcc at offset 4 (after the
+/// box size), as opposed to already-raw init data. The external Widevine helper
+/// needs the complete box, so raw init data cannot be presented as one.
+pub fn is_box(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[4..8] == b"pssh"
+}
+
 /// Returns the init data of a PSSH box, or the input unchanged when it is not a
 /// box (already the raw `WidevinePsshData`).
 pub fn init_data(bytes: &[u8]) -> Result<Vec<u8>, PsshError> {

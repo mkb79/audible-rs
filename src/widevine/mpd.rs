@@ -18,8 +18,12 @@ const CENC_NAMESPACE: &str = "urn:mpeg:cenc:2013";
 /// The single audio stream described by a Widevine MPD.
 #[derive(Clone)]
 pub struct WidevineStream {
-    /// Widevine PSSH init data (input to the license challenge).
+    /// Widevine PSSH init data (input to the native CDM's license challenge).
     pub pssh_init_data: Vec<u8>,
+    /// The complete Widevine PSSH box, when the MPD carried one (not already
+    /// raw init data). The external licensing helper needs the whole box;
+    /// `None` means the MPD supplied only raw init data.
+    pub pssh_box: Option<Vec<u8>>,
     /// Absolute URL of the CENC-encrypted `.mp4` (BaseURL resolved).
     pub content_url: String,
     /// Bitrate-inclusive content format, e.g. `XHE_44_137`, `AC4_48_326`.
@@ -41,6 +45,7 @@ impl std::fmt::Debug for WidevineStream {
                 "pssh_init_data",
                 &format_args!("<{} bytes>", self.pssh_init_data.len()),
             )
+            .field("has_pssh_box", &self.pssh_box.is_some())
             .field("content_url", &"<signed URL>")
             .field("content_format", &self.content_format)
             .field("codec", &self.codec)
@@ -84,10 +89,13 @@ pub fn parse(mpd_xml: &str, mpd_url: &str) -> Result<WidevineStream, MpdError> {
         .and_then(|cp| cp.descendants().find(local("pssh")))
         .and_then(|n| n.text())
         .ok_or(MpdError::NoPssh)?;
-    let pssh_box = STANDARD
+    let pssh_bytes = STANDARD
         .decode(pssh_b64.trim())
         .map_err(|_| MpdError::NoPssh)?;
-    let pssh_init_data = pssh::init_data(&pssh_box).map_err(|_| MpdError::NoPssh)?;
+    let pssh_init_data = pssh::init_data(&pssh_bytes).map_err(|_| MpdError::NoPssh)?;
+    // The external Widevine helper needs the complete PSSH box; keep it when the
+    // MPD carried a real box rather than already-raw init data.
+    let pssh_box = pssh::is_box(&pssh_bytes).then_some(pssh_bytes);
 
     // The single audio Representation carries the quality attributes + BaseURL.
     let rep = doc
@@ -128,6 +136,7 @@ pub fn parse(mpd_xml: &str, mpd_url: &str) -> Result<WidevineStream, MpdError> {
 
     Ok(WidevineStream {
         pssh_init_data,
+        pssh_box,
         content_url,
         content_format: content_format(&codec, sample_rate, bandwidth),
         codec,

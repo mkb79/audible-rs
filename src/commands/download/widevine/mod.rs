@@ -22,6 +22,11 @@ use crate::downloader::{
 use crate::naming::join_relative;
 use crate::widevine::{Cdm, ContentKey, Device, WidevineStream, cenc, mpd};
 
+pub(crate) mod bridge;
+
+pub(crate) use bridge::{WidevineBridge, check_helper};
+use bridge::StartOutcome;
+
 /// Loads the account's configured Widevine CDM. Returns the client plus the
 /// device's Widevine security level (1 = L1 hardware; 3 = software/L3) — used
 /// to gate Atmos, which the server only licenses to L1. Errors clearly if no
@@ -64,6 +69,90 @@ pub(super) async fn license_keys(
     let challenge = cdm.challenge(pssh_init_data, true)?;
     let license = request_drmlicense(client, country_code, asin, &challenge.message).await?;
     Ok(cdm.parse_license(&challenge, &license)?)
+}
+
+/// The account's Widevine key source for a download: either the native CDM
+/// (with its device security level, which gates Atmos) or the external
+/// licensing helper. An account configures exactly one of the two.
+pub(super) enum WidevineKeys<'a> {
+    /// The in-tree Widevine CDM, built from the account's `.wvd` device.
+    Cdm { cdm: &'a Cdm, security_level: u8 },
+    /// The account's external Widevine licensing helper.
+    Helper(&'a WidevineBridge),
+}
+
+/// Loads the account's configured external Widevine licensing helper. Errors
+/// clearly when none is configured.
+pub(super) fn load_helper_bridge(ctx: &Ctx) -> Result<WidevineBridge> {
+    let account = ctx.account()?;
+    let command = account.widevine_helper.as_deref().ok_or_else(|| {
+        anyhow!(
+            "no Widevine licensing helper configured for this account. Set one with \
+             `account widevine set --helper <COMMAND>`."
+        )
+    })?;
+    WidevineBridge::new(command)
+}
+
+/// Acquires the title's content keys from the chosen key source. The CDM builds
+/// the challenge from the PSSH init data locally; the helper owns the challenge
+/// and needs the complete PSSH box. Both take the challenge online to
+/// `drmlicense` and open the reply into the content keys.
+async fn fetch_keys(
+    client: &Client,
+    country_code: &str,
+    asin: &str,
+    keys: &WidevineKeys<'_>,
+    stream: &WidevineStream,
+) -> Result<Vec<ContentKey>> {
+    match keys {
+        WidevineKeys::Cdm { cdm, .. } => {
+            license_keys(client, country_code, asin, cdm, &stream.pssh_init_data).await
+        }
+        WidevineKeys::Helper(bridge) => {
+            helper_license_keys(client, country_code, asin, bridge, stream).await
+        }
+    }
+}
+
+/// Acquires the content keys through the external helper: one session carries
+/// the whole exchange (the helper keeps its provider session in memory between
+/// messages). The session opens with the capability + version handshake, then
+/// asks the helper to begin with the complete PSSH box. The helper answers with
+/// either a license challenge to take online — fetched here and opened on the
+/// same live session — or, when it advertised a cache and already holds the
+/// keys, the keys themselves, which skips the online exchange. Either way the
+/// session is closed cleanly.
+async fn helper_license_keys(
+    client: &Client,
+    country_code: &str,
+    asin: &str,
+    bridge: &WidevineBridge,
+    stream: &WidevineStream,
+) -> Result<Vec<ContentKey>> {
+    // The helper needs the complete PSSH box; raw init data cannot stand in.
+    let pssh_box = stream.pssh_box.as_deref().ok_or_else(|| {
+        anyhow!(
+            "{asin}: this title's manifest carries only raw Widevine init data, but the \
+             configured Widevine helper requires a complete Widevine PSSH box"
+        )
+    })?;
+    let mut session = bridge.start().await?;
+    session.check().await?;
+    let keys = match session.widevine_start(asin, pssh_box).await? {
+        StartOutcome::Cached(keys) => {
+            session.finish().await?;
+            keys
+        }
+        StartOutcome::Challenge(challenge) => {
+            let license =
+                request_drmlicense(client, country_code, asin, &challenge.message).await?;
+            let keys = session.content_keys(&license).await?;
+            session.finish().await?;
+            keys
+        }
+    };
+    Ok(keys)
 }
 
 /// Picks the license key the audio track is encrypted with. AAC-LC licenses
@@ -587,8 +676,7 @@ pub(super) async fn download_audio_widevine(
     quality: Quality,
     spatial: bool,
     xhe: bool,
-    cdm: &Cdm,
-    security_level: u8,
+    keys: WidevineKeys<'_>,
     dir: &Path,
     base: &str,
     force: bool,
@@ -598,15 +686,19 @@ pub(super) async fn download_audio_widevine(
     recorded: Option<&RecordedCenc>,
     mp: Option<&MultiProgress>,
 ) -> Result<(Vec<(String, String)>, Option<String>)> {
-    // Atmos needs Widevine L1; an L3 CDM is denied ec+3/ac-4 at drmlicense.
-    let spatial = if spatial && security_level != 1 {
-        eprintln!(
-            "{asin}: Dolby Atmos needs a Widevine L1 device (this CDM is L{security_level}); \
-             downloading stereo instead"
-        );
-        false
-    } else {
-        spatial
+    // Atmos needs Widevine L1; an L3 CDM is denied ec+3/ac-4 at drmlicense, so
+    // the local CDM path downgrades to stereo up front. The external helper
+    // makes no L1 claim (the contract leaves spatial selection separate), so its
+    // request is left as-is for the server to grant or deny.
+    let spatial = match &keys {
+        WidevineKeys::Cdm { security_level, .. } if spatial && *security_level != 1 => {
+            eprintln!(
+                "{asin}: Dolby Atmos needs a Widevine L1 device (this CDM is L{security_level}); \
+                 downloading stereo instead"
+            );
+            false
+        }
+        _ => spatial,
     };
 
     // 1. license -> grant. A Mpeg fallback (podcast / no Widevine asset, e.g.
@@ -706,7 +798,7 @@ pub(super) async fn download_audio_widevine(
             force,
             mp,
         },
-        || license_keys(client, marketplace, asin, cdm, &stream.pssh_init_data),
+        || fetch_keys(client, marketplace, asin, &keys, &stream),
         // What was decrypted from the old pair is not this title's audio
         // (a replaced source) or noise (a wrong key): drop its record
         // before the pair changes, so `--decrypt` regenerates it — in this
@@ -929,6 +1021,7 @@ mod tests {
         fn stream(&self, default_kid: Option<[u8; 16]>) -> WidevineStream {
             WidevineStream {
                 pssh_init_data: Vec::new(),
+                pssh_box: None,
                 content_url: format!("{}/book.mp4", self.server.uri()),
                 content_format: "AAC_44_128".into(),
                 codec: "mp4a.40.2".into(),
