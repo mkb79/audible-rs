@@ -69,10 +69,9 @@ impl std::fmt::Debug for StartOutcome {
             StartOutcome::Challenge(challenge) => {
                 f.debug_tuple("Challenge").field(challenge).finish()
             }
-            StartOutcome::Cached(keys) => f
-                .debug_struct("Cached")
-                .field("keys", &keys.len())
-                .finish(),
+            StartOutcome::Cached(keys) => {
+                f.debug_struct("Cached").field("keys", &keys.len()).finish()
+            }
         }
     }
 }

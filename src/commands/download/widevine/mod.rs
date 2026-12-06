@@ -24,8 +24,8 @@ use crate::widevine::{Cdm, ContentKey, Device, WidevineStream, cenc, mpd, pssh};
 
 pub(crate) mod bridge;
 
-pub(crate) use bridge::{WidevineBridge, check_helper};
 use bridge::StartOutcome;
+pub(crate) use bridge::{WidevineBridge, check_helper};
 
 /// Loads the account's configured Widevine CDM. Returns the client plus the
 /// device's Widevine security level (1 = L1 hardware; 3 = software/L3) — used
