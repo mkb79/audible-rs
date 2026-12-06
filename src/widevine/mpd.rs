@@ -247,23 +247,29 @@ mod tests {
     /// init data and the retained complete box come through.
     #[test]
     fn parses_extended_size_pssh_box() {
+        // Build the fixture once; the manifest and the expected box both come
+        // from this same string, so the expectation is derived from the input,
+        // not from the parser under test.
+        let pssh_b64 = pssh_box_ext(&[0x08, 0x01]);
+        let expected_box = STANDARD.decode(&pssh_b64).unwrap();
         let mpd = format!(
             r#"<?xml version="1.0"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="static">
   <Period><AdaptationSet contentType="audio">
     <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed">
-      <cenc:pssh>{}</cenc:pssh>
+      <cenc:pssh>{pssh_b64}</cenc:pssh>
     </ContentProtection>
     <Representation id="0" codecs="mp4a.40.2" audioSamplingRate="44100" bandwidth="131072">
       <BaseURL>book.mp4</BaseURL>
     </Representation>
   </AdaptationSet></Period>
 </MPD>"#,
-            pssh_box_ext(&[0x08, 0x01])
         );
         let s = parse(&mpd, "https://cdn.example/manifest.mpd").unwrap();
         assert_eq!(s.pssh_init_data, vec![0x08, 0x01]);
-        assert!(s.pssh_box.is_some());
+        // The retained box must be the complete input box, 64-bit largesize
+        // field and all — byte-for-byte, exactly what H2OKing's helper gets.
+        assert_eq!(s.pssh_box.as_deref(), Some(expected_box.as_slice()));
     }
 
     #[test]
