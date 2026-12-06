@@ -20,7 +20,7 @@ use crate::downloader::{
     request_widevine_license,
 };
 use crate::naming::join_relative;
-use crate::widevine::{Cdm, ContentKey, Device, WidevineStream, cenc, mpd};
+use crate::widevine::{Cdm, ContentKey, Device, WidevineStream, cenc, mpd, pssh};
 
 pub(crate) mod bridge;
 
@@ -137,6 +137,15 @@ async fn helper_license_keys(
              configured Widevine helper requires a complete Widevine PSSH box"
         )
     })?;
+    // Reject a box the helper would reject anyway (declared size ≠ length),
+    // so the fault is reported here instead of surfacing late from the helper.
+    if !pssh::box_len_matches(pssh_box) {
+        return Err(anyhow!(
+            "{asin}: the manifest's Widevine PSSH box is malformed (its declared box size \
+             does not match its length); the configured Widevine helper requires a \
+             well-formed PSSH box"
+        ));
+    }
     let mut session = bridge.start().await?;
     session.check().await?;
     let keys = match session.widevine_start(asin, pssh_box).await? {

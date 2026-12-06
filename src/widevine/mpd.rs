@@ -225,6 +225,47 @@ mod tests {
         STANDARD.encode(&b)
     }
 
+    /// The same box in the 64-bit `largesize` form (32-bit size == 1).
+    fn pssh_box_ext(data: &[u8]) -> String {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u32.to_be_bytes()); // size == 1 → largesize follows
+        b.extend_from_slice(b"pssh");
+        b.extend_from_slice(&[0u8; 8]); // largesize placeholder
+        b.extend_from_slice(&[0, 0, 0, 0]); // version + flags
+        b.extend_from_slice(&[
+            0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d,
+            0x21, 0xed,
+        ]);
+        b.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        b.extend_from_slice(data);
+        let total = b.len() as u64;
+        b[8..16].copy_from_slice(&total.to_be_bytes());
+        STANDARD.encode(&b)
+    }
+
+    /// An extended-size PSSH box is parsed, not misread as truncated: both the
+    /// init data and the retained complete box come through.
+    #[test]
+    fn parses_extended_size_pssh_box() {
+        let mpd = format!(
+            r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="static">
+  <Period><AdaptationSet contentType="audio">
+    <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed">
+      <cenc:pssh>{}</cenc:pssh>
+    </ContentProtection>
+    <Representation id="0" codecs="mp4a.40.2" audioSamplingRate="44100" bandwidth="131072">
+      <BaseURL>book.mp4</BaseURL>
+    </Representation>
+  </AdaptationSet></Period>
+</MPD>"#,
+            pssh_box_ext(&[0x08, 0x01])
+        );
+        let s = parse(&mpd, "https://cdn.example/manifest.mpd").unwrap();
+        assert_eq!(s.pssh_init_data, vec![0x08, 0x01]);
+        assert!(s.pssh_box.is_some());
+    }
+
     #[test]
     fn parses_stream_and_derives_format() {
         let mpd = format!(

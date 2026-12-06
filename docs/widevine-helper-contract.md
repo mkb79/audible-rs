@@ -111,8 +111,13 @@ the gate cannot drift mid-session.
     The bridge **skips** the Audible request, validates and matches the keys
     (§5), and `finish()`es. Accepted only when **this session's** `check_ok`
     advertised `"cache"`; an unadvertised `cached_keys` is an unexpected type and
-    is rejected (§6). On a cache miss the helper MUST reply `license_request`,
-    never a non-matching `cached_keys`.
+    is rejected (§6). Because `widevine_start` does not carry the selected
+    track's KID, the helper decides hit versus miss from the supplied PSSH
+    alone: with no cached result for that PSSH it MUST reply `license_request`.
+    It cannot tell whether a cached result covers the track the bridge will
+    select; a `cached_keys` reply whose keys do not include that KID is
+    therefore a **cache mismatch** the bridge detects and reports (§5), with no
+    automatic fresh-license attempt — not a helper fault.
   - `license_request` — `challenge_b64` is the Widevine license challenge
     (base64). The bridge performs the Audible `drmlicense` request and sends
     `license_response`.
