@@ -46,6 +46,38 @@ fn declared_box_len(bytes: &[u8]) -> Option<u64> {
     }
 }
 
+/// The Widevine DRM SystemID — the 16-byte UUID
+/// (`edef8ba9-79d6-4ace-a3c8-27dcd51d21ed`) a Widevine `pssh` box carries in its
+/// full-box header.
+pub const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+    0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
+];
+
+/// The SystemID a `pssh` box declares, or `None` when `bytes` is not a `pssh`
+/// box or its header is truncated before the SystemID. Skips the optional
+/// 64-bit `largesize` and the full-box version/flags, exactly as [`init_data`],
+/// so the read lands on the same 16 bytes.
+pub fn system_id(bytes: &[u8]) -> Option<[u8; 16]> {
+    let mut cur = Cursor::new(bytes);
+    let box_size = cur.u32().ok()?;
+    if cur.take(4).ok()? != b"pssh" {
+        return None;
+    }
+    if box_size == 1 {
+        cur.take(8).ok()?; // 64-bit largesize
+    }
+    cur.u8().ok()?; // version
+    cur.take(3).ok()?; // flags
+    cur.take(16).ok()?.try_into().ok()
+}
+
+/// Whether `bytes` is a `pssh` box whose embedded SystemID is Widevine's. The
+/// MPD's XML scheme label alone does not classify a box: a correctly sized box
+/// for another DRM system must not be presented as Widevine.
+pub fn is_widevine_box(bytes: &[u8]) -> bool {
+    system_id(bytes) == Some(WIDEVINE_SYSTEM_ID)
+}
+
 /// Returns the init data of a PSSH box, or the input unchanged when it is not a
 /// box (already the raw `WidevinePsshData`).
 pub fn init_data(bytes: &[u8]) -> Result<Vec<u8>, PsshError> {
@@ -205,5 +237,43 @@ mod tests {
         let mut truncated = v0_box_ext(data);
         truncated.truncate(12);
         assert!(!box_len_matches(&truncated));
+    }
+
+    /// A v0 `pssh` box carrying `system_id`, in the plain 32-bit framing.
+    fn box_with_system_id(system_id: [u8; 16]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u32.to_be_bytes()); // size (unused here)
+        b.extend_from_slice(b"pssh");
+        b.push(0); // version
+        b.extend_from_slice(&[0, 0, 0]); // flags
+        b.extend_from_slice(&system_id);
+        b.extend_from_slice(&0u32.to_be_bytes()); // empty init data
+        b
+    }
+
+    #[test]
+    fn system_id_identifies_widevine_boxes() {
+        // The real Widevine SystemID is recognised; its read lands on the UUID.
+        let wv = box_with_system_id(WIDEVINE_SYSTEM_ID);
+        assert_eq!(system_id(&wv), Some(WIDEVINE_SYSTEM_ID));
+        assert!(is_widevine_box(&wv));
+        // A right-shaped box for another DRM system is not Widevine (the
+        // `v0_box` helper stamps `[0xed; 16]`, which is not the Widevine UUID).
+        assert!(!is_widevine_box(&v0_box(34, b"xx")));
+        assert_ne!(system_id(&v0_box(34, b"xx")), Some(WIDEVINE_SYSTEM_ID));
+        // The 64-bit `largesize` framing: the read skips the 8-byte largesize
+        // and still lands on the SystemID.
+        let mut wv_ext = Vec::new();
+        wv_ext.extend_from_slice(&1u32.to_be_bytes()); // size == 1 → largesize
+        wv_ext.extend_from_slice(b"pssh");
+        wv_ext.extend_from_slice(&[0u8; 8]); // largesize (value irrelevant here)
+        wv_ext.push(0); // version
+        wv_ext.extend_from_slice(&[0, 0, 0]); // flags
+        wv_ext.extend_from_slice(&WIDEVINE_SYSTEM_ID);
+        wv_ext.extend_from_slice(&0u32.to_be_bytes());
+        assert!(is_widevine_box(&wv_ext));
+        // Not a `pssh` box at all.
+        assert!(!is_widevine_box(b"\x00\x00\x00\x10not-a-pssh-box"));
+        assert_eq!(system_id(b"\x00\x00\x00\x10not-a-pssh-box"), None);
     }
 }

@@ -277,6 +277,19 @@ fn decode_b64(value: &str) -> Option<Vec<u8>> {
     STANDARD.decode(value).ok()
 }
 
+/// Decodes a standard-alphabet Base64 string into a zeroizing buffer, so a
+/// malformed tail cannot leave decoded bytes behind in an unwiped scratch
+/// allocation. `None` on any malformed input. Used for secret values (the
+/// content key); [`decode_b64`] stays for non-secret ones (the key id).
+fn decode_b64_secret(value: &str) -> Option<Zeroizing<Vec<u8>>> {
+    // Decoding shrinks, so the input length is always a safe output size, and
+    // the buffer is wiped on drop even when `decode_slice` errors partway.
+    let mut buf = Zeroizing::new(vec![0u8; value.len()]);
+    let n = STANDARD.decode_slice(value.as_bytes(), &mut buf[..]).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
 /// Validates and decodes a terminal key-bearing reply (`cached_keys` or `keys`)
 /// into content keys. Every entry's `kid_b64` and `key_b64` must decode to 16
 /// bytes. Two different key values for one decoded key id invalidate the whole
@@ -286,7 +299,7 @@ fn decode_b64(value: &str) -> Option<Vec<u8>> {
 fn parse_keys(data: Map<String, Value>) -> Result<Vec<ContentKey>> {
     #[derive(Deserialize)]
     struct KeysReply {
-        keys: Vec<KeyEntry>,
+        keys: Vec<Value>,
     }
     #[derive(Deserialize)]
     struct KeyEntry {
@@ -296,13 +309,37 @@ fn parse_keys(data: Map<String, Value>) -> Result<Vec<ContentKey>> {
     let reply: KeysReply = parse_data(data)?;
     let mut keys: Vec<ContentKey> = Vec::new();
     for entry in reply.keys {
+        // §5: each key entry is a JSON object. Serde's derived struct would also
+        // accept a positional `[kid, key]` array, which drops the field names the
+        // contract requires — reject anything but an object before decoding.
+        if !entry.is_object() {
+            bail!("the Widevine helper returned a malformed key entry");
+        }
+        let entry: KeyEntry = serde_json::from_value(entry)
+            .map_err(|_| anyhow!("the Widevine helper returned a malformed key entry"))?;
+        // Hold the base64 content key in `Zeroizing` as soon as the entry has
+        // deserialized, so no later validation step drops it as a plain
+        // `String`. (A reply missing a field fails the `KeyEntry` deserialize
+        // above before this point; wiping that transient serde copy — like the
+        // transport's own plaintext line buffer — belongs to the transport
+        // key-material hardening, not this per-entry decode.)
+        let key_b64 = Zeroizing::new(entry.key_b64);
         let kid: [u8; 16] = decode_b64(&entry.kid_b64)
             .filter(|bytes| bytes.len() == KEY_LEN)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| anyhow!("the Widevine helper returned a malformed key id"))?;
-        let key = decode_b64(&entry.key_b64)
-            .filter(|bytes| bytes.len() == KEY_LEN)
-            .ok_or_else(|| anyhow!("the Widevine helper returned a malformed content key"))?;
+        // The decoded key lands straight in a zeroizing buffer, so even a
+        // malformed tail leaves no key bytes in an unwiped scratch; every path
+        // (wrong length, duplicate, conflict) then wipes it on drop — not only
+        // the one entry that is kept.
+        let key = match decode_b64_secret(&key_b64) {
+            Some(bytes) if bytes.len() == KEY_LEN => bytes,
+            _ => {
+                return Err(anyhow!(
+                    "the Widevine helper returned a malformed content key"
+                ));
+            }
+        };
         // A repeated key id with a different key is a contradiction the whole
         // reply cannot be trusted past; a byte-identical repeat is one entry.
         if let Some(existing) = keys.iter().find(|k| k.kid == kid) {
@@ -311,10 +348,7 @@ fn parse_keys(data: Map<String, Value>) -> Result<Vec<ContentKey>> {
             }
             continue;
         }
-        keys.push(ContentKey {
-            kid,
-            key: Zeroizing::new(key),
-        });
+        keys.push(ContentKey { kid, key });
     }
     Ok(keys)
 }
@@ -510,6 +544,17 @@ mod tests {
         let data = serde_json::json!({ "keys": [{"kid_b64": b64(&[0u8; 16]), "key_b64": "not base64!!"}] })
             .as_object().unwrap().clone();
         assert!(parse_keys_err(data).contains("content key"));
+    }
+
+    #[test]
+    fn parse_keys_requires_object_entries_not_positional_arrays() {
+        // Serde would otherwise accept a positional [kid, key] array for the
+        // two-field struct, dropping the field names §5 requires.
+        let data = serde_json::json!({ "keys": [[b64(&[0u8; 16]), b64(&[0u8; 16])]] })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(parse_keys_err(data).contains("malformed key entry"));
     }
 
     #[cfg(unix)]

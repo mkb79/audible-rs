@@ -104,11 +104,12 @@ async fn fetch_keys(
     asin: &str,
     keys: &WidevineKeys<'_>,
     stream: &WidevineStream,
-) -> Result<Vec<ContentKey>> {
+) -> Result<(Vec<ContentKey>, KeySource)> {
     match keys {
-        WidevineKeys::Cdm { cdm, .. } => {
-            license_keys(client, country_code, asin, cdm, &stream.pssh_init_data).await
-        }
+        WidevineKeys::Cdm { cdm, .. } => Ok((
+            license_keys(client, country_code, asin, cdm, &stream.pssh_init_data).await?,
+            KeySource::Fresh,
+        )),
         WidevineKeys::Helper(bridge) => {
             helper_license_keys(client, country_code, asin, bridge, stream).await
         }
@@ -129,7 +130,7 @@ async fn helper_license_keys(
     asin: &str,
     bridge: &WidevineBridge,
     stream: &WidevineStream,
-) -> Result<Vec<ContentKey>> {
+) -> Result<(Vec<ContentKey>, KeySource)> {
     // The helper needs the complete PSSH box; raw init data cannot stand in.
     let pssh_box = stream.pssh_box.as_deref().ok_or_else(|| {
         anyhow!(
@@ -148,33 +149,59 @@ async fn helper_license_keys(
     }
     let mut session = bridge.start().await?;
     session.check().await?;
-    let keys = match session.widevine_start(asin, pssh_box).await? {
+    let result = match session.widevine_start(asin, pssh_box).await? {
         StartOutcome::Cached(keys) => {
             session.finish().await?;
-            keys
+            (keys, KeySource::HelperCache)
         }
         StartOutcome::Challenge(challenge) => {
             let license =
                 request_drmlicense(client, country_code, asin, &challenge.message).await?;
             let keys = session.content_keys(&license).await?;
             session.finish().await?;
-            keys
+            (keys, KeySource::Fresh)
         }
     };
-    Ok(keys)
+    Ok(result)
+}
+
+/// Where a title's content keys came from — the origin the no-match diagnosis
+/// needs. A helper `cached_keys` reply that misses the track's key id is a
+/// cache mismatch (contract §5), reported differently from a fresh license that
+/// simply held no key for the track.
+#[derive(Clone, Copy)]
+pub(super) enum KeySource {
+    /// A fresh `drmlicense` exchange — the native CDM, or the helper's
+    /// `license_request` → `keys` path.
+    Fresh,
+    /// The external helper's own cache (`cached_keys`).
+    HelperCache,
 }
 
 /// Picks the license key the audio track is encrypted with. AAC-LC licenses
 /// carry two CONTENT keys and the track uses the second, so the position in
-/// the license says nothing — only the key id does.
-fn select_key(keys: Vec<ContentKey>, track_kid: &[u8; 16]) -> Result<ContentKey> {
+/// the license says nothing — only the key id does. `source` shapes the
+/// diagnosis when no key matches.
+fn select_key(
+    keys: Vec<ContentKey>,
+    track_kid: &[u8; 16],
+    source: KeySource,
+) -> Result<ContentKey> {
     let offered = keys.len();
     let mut matching = keys.into_iter().filter(|key| &key.kid == track_kid);
-    let key = matching.next().ok_or_else(|| {
-        anyhow!(
+    let key = matching.next().ok_or_else(|| match source {
+        // Contract §5: a helper `cached_keys` reply that does not cover the
+        // track's key id is a cache mismatch, not a license that held no key —
+        // and triggers no automatic fresh-license attempt.
+        KeySource::HelperCache => anyhow!(
+            "the Widevine helper's cache holds no key for the audio track's key id \
+             ({offered} content key(s) offered): a cache mismatch — no fresh license \
+             was requested"
+        ),
+        KeySource::Fresh => anyhow!(
             "the license holds no key for the audio track's key id \
              ({offered} content key(s) offered)"
-        )
+        ),
     })?;
     if matching.any(|other| *other.key != *key.key) {
         return Err(anyhow!(
@@ -435,7 +462,7 @@ async fn download_cenc_with_key<F, Fut, B, BFut, S, SFut, T>(
 ) -> Result<T>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<ContentKey>>>,
+    Fut: std::future::Future<Output = Result<(Vec<ContentKey>, KeySource)>>,
     B: FnOnce(PairChange) -> BFut,
     BFut: std::future::Future<Output = Result<()>>,
     S: FnOnce(DownloadOutcome, PathBuf, ContentKey) -> SFut,
@@ -452,7 +479,8 @@ where
             Some(sidecar) if sidecar.kid == track_kid => (sidecar, true),
             sidecar => {
                 foreign_sidecar = sidecar.is_some();
-                (select_key(fetch_license_keys().await?, &track_kid)?, false)
+                let (keys, source) = fetch_license_keys().await?;
+                (select_key(keys, &track_kid, source)?, false)
             }
         };
 
@@ -1063,7 +1091,7 @@ mod tests {
                 || async {
                     self.license_calls
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(license)
+                    Ok((license, KeySource::Fresh))
                 },
                 |change| async move {
                     // Recorded together with what was on disk at that
@@ -1128,22 +1156,37 @@ mod tests {
 
     #[test]
     fn select_key_goes_by_key_id_not_position() {
-        let chosen = select_key(two_key_license(), &KID_B).unwrap();
+        let chosen = select_key(two_key_license(), &KID_B, KeySource::Fresh).unwrap();
         assert_eq!((chosen.kid, chosen.key[0]), (KID_B, 0x0B));
-        let chosen = select_key(two_key_license(), &KID_A).unwrap();
+        let chosen = select_key(two_key_license(), &KID_A, KeySource::Fresh).unwrap();
         assert_eq!((chosen.kid, chosen.key[0]), (KID_A, 0x0A));
 
-        // No key for the track.
-        let error = select_key(vec![key(KID_A, 1)], &KID_B).err().unwrap();
+        // No key for the track (a fresh license held none).
+        let error = select_key(vec![key(KID_A, 1)], &KID_B, KeySource::Fresh)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("no key for the audio track"));
-        assert!(select_key(Vec::new(), &KID_B).is_err());
+        assert!(select_key(Vec::new(), &KID_B, KeySource::Fresh).is_err());
         // The same key listed twice is fine; two different ones are not.
-        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 1)], &KID_B).is_ok());
-        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 2)], &KID_B).is_err());
+        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 1)], &KID_B, KeySource::Fresh).is_ok());
+        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 2)], &KID_B, KeySource::Fresh).is_err());
         // A key that is not AES-128.
         let mut short = key(KID_B, 1);
         short.key.truncate(15);
-        assert!(select_key(vec![short], &KID_B).is_err());
+        assert!(select_key(vec![short], &KID_B, KeySource::Fresh).is_err());
+    }
+
+    /// A helper `cached_keys` reply that does not cover the track's key id is a
+    /// cache mismatch (contract §5) — diagnosed as such, distinct from a fresh
+    /// license that held no key, and with no fresh-license attempt.
+    #[test]
+    fn helper_cache_without_the_track_key_is_a_cache_mismatch() {
+        let error = select_key(vec![key(KID_A, 1)], &KID_B, KeySource::HelperCache)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("cache mismatch"), "{error}");
+        assert!(error.contains("no fresh license"), "{error}");
     }
 
     #[test]
@@ -1578,7 +1621,7 @@ mod tests {
                 force: false,
                 mp: None,
             },
-            || async { Ok(two_key_license()) },
+            || async { Ok((two_key_license(), KeySource::Fresh)) },
             |_| async { Err(anyhow!("database is locked")) },
             |outcome, path, key| async move { Ok((outcome, path, key)) },
         )
@@ -1611,7 +1654,7 @@ mod tests {
                 force: false,
                 mp: None,
             },
-            || async { Ok(two_key_license()) },
+            || async { Ok((two_key_license(), KeySource::Fresh)) },
             |_| async { Ok(()) },
             |_, path, _| {
                 let lock_dir = &lock_dir;
@@ -1762,7 +1805,7 @@ mod tests {
                 force: false,
                 mp: None,
             },
-            || async { Ok(two_key_license()) },
+            || async { Ok((two_key_license(), KeySource::Fresh)) },
             |_| async { Ok(()) },
             |outcome, path, key| async move { Ok((outcome, path, key)) },
         )
