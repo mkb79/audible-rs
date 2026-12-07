@@ -111,7 +111,7 @@ impl FairPlayBridge {
     /// the one process, since the helper keeps the per-title secrets in its own
     /// memory between messages.
     pub(crate) async fn start(&self) -> Result<FairPlaySession> {
-        let command = crate::config::ctx::shell(&self.command);
+        let command = crate::config::ctx::helper_shell(&self.command);
         let session = Session::start(command).map_err(map_bridge_error)?;
         Ok(FairPlaySession {
             session,
@@ -283,11 +283,15 @@ fn open_key(data: Map<String, Value>, expected_content_id: &str, mismatch: &str)
         content_id: String,
     }
     let opened: Opened = parse_data(data)?;
+    // The hex content key is secret too: hold it in `Zeroizing` immediately —
+    // before the track check can return — so a key for a mismatched content_id
+    // is wiped as well, not only the decoded bytes (AUD-348).
+    let content_key_hex = Zeroizing::new(opened.content_key);
     if opened.content_id != expected_content_id {
         bail!("{mismatch}");
     }
     let key = Zeroizing::new(
-        hex::decode(opened.content_key.trim())
+        hex::decode(content_key_hex.trim())
             .map_err(|_| anyhow!("the FairPlay helper returned a non-hex key"))?,
     );
     if key.len() != 16 {

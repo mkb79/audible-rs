@@ -139,7 +139,12 @@ impl Process {
             Err(err) => return Err(BridgeError::Io(err)),
         };
 
-        let mut line = Vec::new();
+        // The reply line can carry the content key; hold it in a zeroizing
+        // buffer so the assembled line is wiped on drop rather than left in
+        // freed heap. (A reply that outgrows the buffer may still leave
+        // reallocated copies — transport-wide key hygiene is tracked in
+        // AUD-347.)
+        let mut line = zeroize::Zeroizing::new(Vec::new());
         (&mut self.stdout)
             .take(MAX_LINE_BYTES as u64)
             .read_until(b'\n', &mut line)
