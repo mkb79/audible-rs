@@ -166,6 +166,9 @@ impl FairPlaySession {
 
     /// Asks the helper to begin acquiring the key for a title. `cert` is the
     /// server certificate from the license grant, passed through to the helper.
+    /// `asin` is the title the exchange belongs to; the helper may record it
+    /// next to the cached key as a human-readable label, but it is never used to
+    /// select a key or decide a cache hit (that stays keyed on `content_id`).
     /// The helper answers with either an SPC to take online, or — only when it
     /// advertised the `cache` capability in this session's handshake — a key it
     /// already held for this content id. An unadvertised cached reply, or any
@@ -175,6 +178,7 @@ impl FairPlaySession {
         serial: &str,
         content_id: &str,
         cert: &str,
+        asin: &str,
     ) -> Result<StartOutcome> {
         let reply = self
             .send(
@@ -183,6 +187,7 @@ impl FairPlaySession {
                     "serial": serial,
                     "content_id": content_id,
                     "cert": cert,
+                    "asin": asin,
                 }),
             )
             .await?;
@@ -457,6 +462,7 @@ mod tests {
             need '"serial":"DEVICE-SERIAL"' "$start"
             need '"content_id":"content-id"' "$start"
             need '"cert":"cert-base64"' "$start"
+            need '"asin":"ASIN1"' "$start"
             echo '{"version":1,"message":"spc_created","data":{"spc":"QUJD"}}'
             IFS= read -r lic || exit 3
             need '"message":"fairplay_license"' "$lic"
@@ -469,7 +475,7 @@ mod tests {
 
         session.check().await.unwrap();
         let outcome = session
-            .fairplay_start("DEVICE-SERIAL", "content-id", "cert-base64")
+            .fairplay_start("DEVICE-SERIAL", "content-id", "cert-base64", "ASIN1")
             .await
             .unwrap();
         let challenge = match outcome {
@@ -506,7 +512,7 @@ mod tests {
         let mut session = bridge.start().await.unwrap();
         session.check().await.unwrap();
         let outcome = session
-            .fairplay_start("serial", "content-id", "cert")
+            .fairplay_start("serial", "content-id", "cert", "ASIN1")
             .await
             .unwrap();
         let fpkey = match outcome {
@@ -533,7 +539,7 @@ mod tests {
         let mut session = bridge.start().await.unwrap();
         session.check().await.unwrap();
         let err = session
-            .fairplay_start("serial", "content-id", "cert")
+            .fairplay_start("serial", "content-id", "cert", "ASIN1")
             .await
             .unwrap_err()
             .to_string();
@@ -553,7 +559,7 @@ mod tests {
         let mut session = bridge.start().await.unwrap();
         session.check().await.unwrap();
         let err = session
-            .fairplay_start("serial", "content-id", "cert")
+            .fairplay_start("serial", "content-id", "cert", "ASIN1")
             .await
             .unwrap_err()
             .to_string();
@@ -575,7 +581,7 @@ mod tests {
         let mut session = bridge.start().await.unwrap();
         session.check().await.unwrap();
         session
-            .fairplay_start("serial", "content-id", "cert")
+            .fairplay_start("serial", "content-id", "cert", "ASIN1")
             .await
             .unwrap();
         let err = session
@@ -625,7 +631,7 @@ mod tests {
         let mut session = bridge.start().await.unwrap();
         session.check().await.unwrap();
         let err = session
-            .fairplay_start("serial", "content-id", "cert")
+            .fairplay_start("serial", "content-id", "cert", "ASIN1")
             .await
             .unwrap_err()
             .to_string();
