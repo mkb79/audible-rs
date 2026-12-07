@@ -5,11 +5,15 @@ configured FairPlay licensing **helper**. Layered on the generic helper transpor
 (envelope version 1). This document defines the FairPlay message vocabulary and
 which reply finishes the workflow. It does not describe any helper's internals.
 
-*(Rev 4: explicit `check`/`check_ok` field rules; `check` is exchange-terminal,
-not session-terminal; narrowed the "stale binary" claim; clarified helper key
-material vs the per-request grant certificate; pinned the `content_id` binding of
-both terminal replies. Rev 3: `check` at `set` and at every session start, never
-persisted, `contract` required each time.)*
+*(Rev 5: `fairplay_start` carries an optional `asin` — a title label the helper
+may record alongside a cached key; it is never an input to key selection or to the
+cache-hit decision (both stay keyed on `content_id`). Additive and
+contract-compatible: a helper predating it simply ignores the field, so `contract`
+stays `1`. Rev 4: explicit `check`/`check_ok` field rules; `check` is
+exchange-terminal, not session-terminal; narrowed the "stale binary" claim;
+clarified helper key material vs the per-request grant certificate; pinned the
+`content_id` binding of both terminal replies. Rev 3: `check` at `set` and at every
+session start, never persisted, `contract` required each time.)*
 
 ## 1. Layering and versioning
 
@@ -99,11 +103,17 @@ session (negligible beside the key exchange and the download).
 
 | Direction | message | data |
 |---|---|---|
-| bridge → helper | `fairplay_start` | `{ "serial", "content_id", "cert" }` |
+| bridge → helper | `fairplay_start` | `{ "serial", "content_id", "cert", "asin" }` |
 
 - `serial`: registered device serial (string).
 - `content_id`: the track's FairPlay content id (§7). String.
 - `cert`: the FairPlay service certificate from the Audible grant (base64).
+- `asin`: the title the exchange belongs to (§7). String, **informational**: the
+  bridge always sends it, but a helper MAY ignore it. A helper that keeps its own
+  cache MAY store it next to the key as a human-readable label, so a cached
+  `content_id` can later be traced to a title. It MUST NOT be used to select a
+  key, to form the cache key, or to decide a `cache_hit` — those are keyed on
+  `content_id` alone (§5, §8).
 
 Success reply is **exactly one of**:
 
@@ -206,6 +216,9 @@ All JSON is UTF-8.
   media's `skd://` URI with the scheme prefix **stripped** (e.g.
   `a89847ec-cf1b-4d2c-a686-434954f7ed3c`), the same string stored in the `.fpkey`
   sidecar and compared by exact string equality. No `skd://` prefix on the wire.
+- `asin`: the title's Audible ASIN as audible-rs holds it (e.g. `B0DKPDZDVR`), a
+  plain UTF-8 string. Opaque to the contract: the bridge does not constrain its
+  shape and a helper that records it stores it verbatim.
 
 ## 8. Local cache precedence
 
