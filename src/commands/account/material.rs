@@ -332,7 +332,12 @@ pub(super) async fn fairplay_set(ctx: &Ctx, command: &str) -> Result<()> {
     // Verify the command answers the FairPlay handshake before storing it, so a
     // wrong or incompatible helper is rejected now rather than at the first
     // download. Nothing about the helper is persisted beyond the command itself.
-    crate::commands::download::fairplay::check_helper(command).await?;
+    // Under the interrupt guard so a Ctrl-C/SIGTERM during the probe cancels it
+    // and ends the helper's process group instead of orphaning it (AUD-347 B).
+    crate::commands::interrupt::until_signal(crate::commands::download::fairplay::check_helper(
+        command,
+    ))
+    .await?;
     set_fairplay_helper(ctx, &account, command)?;
     eprintln!("set fairplay_helper");
     Ok(())

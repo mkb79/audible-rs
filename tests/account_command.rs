@@ -393,17 +393,20 @@ fn login_sign_in_methods_parse_and_exclude_each_other() {
 ///
 /// `set` also runs the FairPlay capability + version handshake before storing,
 /// so the command must answer it. A minimal cross-platform stand-in prints one
-/// `check_ok` line and exits; the transport tolerates a helper that replies
-/// without reading its request.
+/// `check_ok` line, then drains its stdin until EOF and exits — mirroring a real
+/// helper's lifecycle, which keeps reading requests until `finish` closes stdin.
+/// Draining matters: it keeps stdin readable so the handshake request write can
+/// never lose a race with the helper's exit (a closed stdin would surface as a
+/// broken pipe and the reply would be discarded as untrusted).
 #[tokio::test]
 async fn fairplay_set_accepts_an_iphone_account() {
     let dir = tempfile::tempdir().unwrap();
     seed_account(dir.path(), "iphone").await;
 
     let helper = if cfg!(windows) {
-        r#"echo {"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}"#
+        r#"echo {"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}& sort >nul"#
     } else {
-        r#"printf '{"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}\n'"#
+        r#"printf '{"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}\n'; cat >/dev/null"#
     };
 
     run(dir.path(), &["fairplay", "set", helper])

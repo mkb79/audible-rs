@@ -589,6 +589,34 @@ async fn run_password_command_within(
     Ok(SecretString::from(pass))
 }
 
+/// Whether `name` is an environment variable this crate uses to carry a secret
+/// — an account password, the new password for a rotation, or the plugin
+/// broker token — so an external helper must not inherit it. Matched
+/// case-insensitively, because Windows environment names are and the `env`
+/// password source builds its per-account variant from an uppercased name; the
+/// `_` delimiter keeps unrelated names (e.g. `AUDIBLE_AUTH_PASSWORDLESS`) out.
+fn is_inherited_credential(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name == "AUDIBLE_AUTH_PASSWORD"
+        || name.starts_with("AUDIBLE_AUTH_PASSWORD_")
+        || name == "AUDIBLE_NEW_AUTH_PASSWORD"
+        || name == "AUDIBLE_BROKER_TOKEN"
+}
+
+/// Strips the crate's own secret environment variables from a child command, so
+/// an external helper never inherits them. Everything else the child would
+/// inherit (PATH, HOME, proxy settings, and whatever its own command sets) is
+/// left in place, so a conformant helper keeps working. (Third-party secrets a
+/// user's setup may export — a vault session, say — are not enumerable here;
+/// `std::env::vars_os` also copies each value, which this drops at once.)
+fn deny_inherited_credentials(cmd: &mut tokio::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if is_inherited_credential(&name.to_string_lossy()) {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
 /// The shell call that runs `command`.
 #[cfg(not(windows))]
 pub(crate) fn shell(command: &str) -> tokio::process::Command {
@@ -611,6 +639,41 @@ pub(crate) fn shell(command: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("cmd");
     cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
     cmd
+}
+
+/// The shell call that runs an **external DRM helper** `command`: like
+/// [`shell`], but with the crate's own secret environment variables stripped so
+/// the helper (which may be third-party) never inherits them. Only a helper
+/// launch uses this; the password-source `shell` keeps the full environment it
+/// may need to produce the password.
+pub(crate) fn helper_shell(command: &str) -> tokio::process::Command {
+    let mut cmd = shell(command);
+    deny_inherited_credentials(&mut cmd);
+    cmd
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::is_inherited_credential;
+
+    #[test]
+    fn credential_env_policy_covers_the_crate_secrets_case_insensitively() {
+        // The account password family (exact and per-account), the rotation
+        // password, and the broker token are stripped.
+        assert!(is_inherited_credential("AUDIBLE_AUTH_PASSWORD"));
+        assert!(is_inherited_credential(
+            "AUDIBLE_AUTH_PASSWORD_MARCEL_ANDROID"
+        ));
+        assert!(is_inherited_credential("AUDIBLE_NEW_AUTH_PASSWORD"));
+        assert!(is_inherited_credential("AUDIBLE_BROKER_TOKEN"));
+        // Case-insensitive (Windows preserves case but matches without it).
+        assert!(is_inherited_credential("Audible_Auth_Password_Book_Club"));
+        // The `_` delimiter keeps unrelated names out.
+        assert!(!is_inherited_credential("AUDIBLE_AUTH_PASSWORDLESS"));
+        assert!(!is_inherited_credential("PATH"));
+        assert!(!is_inherited_credential("HOME"));
+        assert!(!is_inherited_credential("AUDIBLE_CONFIG_DIR"));
+    }
 }
 
 /// Ends the shell and everything it started.
