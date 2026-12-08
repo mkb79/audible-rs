@@ -45,6 +45,9 @@ pub(super) struct DownloadPlan<'a> {
     pub(super) external: &'a super::ExternalDocs,
     /// The account's loaded Widevine CDM (+ security level), if configured.
     pub(super) cdm: Option<&'a (crate::widevine::Cdm, u8)>,
+    /// The account's loaded external Widevine licensing helper, if configured —
+    /// the alternative Widevine key source to `cdm` (never both at once).
+    pub(super) wv_bridge: Option<&'a super::widevine::WidevineBridge>,
     /// The account's loaded FairPlay licensing helper, if configured.
     pub(super) fp_bridge: Option<&'a super::fairplay::bridge::FairPlayBridge>,
     /// Where heavy (audio) transfers add their byte bar; `None` when no
@@ -221,7 +224,7 @@ pub(super) async fn download_one(
                 // with. Without one the audio branch stops right below, naming
                 // the reason and the way out, so a line promising a path we are
                 // about to fail on would contradict the next one (AUD-215).
-                if plan.cdm.is_some() {
+                if plan.cdm.is_some() || plan.wv_bridge.is_some() {
                     eprintln!("{asin}: no aaxc asset (Widevine only) — using the Widevine path");
                 }
                 widevine_audio = true;
@@ -269,10 +272,24 @@ pub(super) async fn download_one(
                 written.extend(paths);
             }
             Artifact::Audio if widevine_audio => {
-                let (cdm, security_level) = plan.cdm.context(
-                    "this title is streaming-only and needs a Widevine CDM — configure one \
-                     with `account widevine fetch <URL>` or `account widevine set <PATH>`",
-                )?;
+                // The Widevine key source is a CDM or an external helper (never
+                // both — enforced where they are loaded). Build whichever the
+                // account configured; error with both ways out when neither is.
+                let keys = if let Some((cdm, security_level)) = plan.cdm {
+                    widevine::WidevineKeys::Cdm {
+                        cdm,
+                        security_level: *security_level,
+                    }
+                } else if let Some(bridge) = plan.wv_bridge {
+                    widevine::WidevineKeys::Helper(bridge)
+                } else {
+                    anyhow::bail!(
+                        "this title is streaming-only and needs a Widevine key source — \
+                         configure a CDM with `account widevine fetch <URL>` or \
+                         `account widevine set <PATH>`, or a licensing helper with \
+                         `account widevine set --helper <COMMAND>`"
+                    );
+                };
                 // The grant's pdf_url (AUD-103 phase 1) is intentionally unused:
                 // PDFs load via the companion-file URL now (verified equivalent).
                 let (paths, _pdf_url) = widevine::download_audio_widevine(
@@ -283,8 +300,7 @@ pub(super) async fn download_one(
                     plan.quality,
                     plan.spatial,
                     plan.codec_xhe,
-                    cdm,
-                    *security_level,
+                    keys,
                     plan.dir,
                     &base,
                     plan.force,

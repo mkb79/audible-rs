@@ -20,7 +20,12 @@ use crate::downloader::{
     request_widevine_license,
 };
 use crate::naming::join_relative;
-use crate::widevine::{Cdm, ContentKey, Device, WidevineStream, cenc, mpd};
+use crate::widevine::{Cdm, ContentKey, Device, WidevineStream, cenc, mpd, pssh};
+
+pub(crate) mod bridge;
+
+use bridge::StartOutcome;
+pub(crate) use bridge::{WidevineBridge, check_helper};
 
 /// Loads the account's configured Widevine CDM. Returns the client plus the
 /// device's Widevine security level (1 = L1 hardware; 3 = software/L3) — used
@@ -66,17 +71,137 @@ pub(super) async fn license_keys(
     Ok(cdm.parse_license(&challenge, &license)?)
 }
 
+/// The account's Widevine key source for a download: either the native CDM
+/// (with its device security level, which gates Atmos) or the external
+/// licensing helper. An account configures exactly one of the two.
+pub(super) enum WidevineKeys<'a> {
+    /// The in-tree Widevine CDM, built from the account's `.wvd` device.
+    Cdm { cdm: &'a Cdm, security_level: u8 },
+    /// The account's external Widevine licensing helper.
+    Helper(&'a WidevineBridge),
+}
+
+/// Loads the account's configured external Widevine licensing helper. Errors
+/// clearly when none is configured.
+pub(super) fn load_helper_bridge(ctx: &Ctx) -> Result<WidevineBridge> {
+    let account = ctx.account()?;
+    let command = account.widevine_helper.as_deref().ok_or_else(|| {
+        anyhow!(
+            "no Widevine licensing helper configured for this account. Set one with \
+             `account widevine set --helper <COMMAND>`."
+        )
+    })?;
+    WidevineBridge::new(command)
+}
+
+/// Acquires the title's content keys from the chosen key source. The CDM builds
+/// the challenge from the PSSH init data locally; the helper owns the challenge
+/// and needs the complete PSSH box. Both take the challenge online to
+/// `drmlicense` and open the reply into the content keys.
+async fn fetch_keys(
+    client: &Client,
+    country_code: &str,
+    asin: &str,
+    keys: &WidevineKeys<'_>,
+    stream: &WidevineStream,
+) -> Result<(Vec<ContentKey>, KeySource)> {
+    match keys {
+        WidevineKeys::Cdm { cdm, .. } => Ok((
+            license_keys(client, country_code, asin, cdm, &stream.pssh_init_data).await?,
+            KeySource::Fresh,
+        )),
+        WidevineKeys::Helper(bridge) => {
+            helper_license_keys(client, country_code, asin, bridge, stream).await
+        }
+    }
+}
+
+/// Acquires the content keys through the external helper: one session carries
+/// the whole exchange (the helper keeps its provider session in memory between
+/// messages). The session opens with the capability + version handshake, then
+/// asks the helper to begin with the complete PSSH box. The helper answers with
+/// either a license challenge to take online — fetched here and opened on the
+/// same live session — or, when it advertised a cache and already holds the
+/// keys, the keys themselves, which skips the online exchange. Either way the
+/// session is closed cleanly.
+async fn helper_license_keys(
+    client: &Client,
+    country_code: &str,
+    asin: &str,
+    bridge: &WidevineBridge,
+    stream: &WidevineStream,
+) -> Result<(Vec<ContentKey>, KeySource)> {
+    // The helper needs the complete PSSH box; raw init data cannot stand in.
+    let pssh_box = stream.pssh_box.as_deref().ok_or_else(|| {
+        anyhow!(
+            "{asin}: this title's manifest carries only raw Widevine init data, but the \
+             configured Widevine helper requires a complete Widevine PSSH box"
+        )
+    })?;
+    // Reject a box the helper would reject anyway (declared size ≠ length),
+    // so the fault is reported here instead of surfacing late from the helper.
+    if !pssh::box_len_matches(pssh_box) {
+        return Err(anyhow!(
+            "{asin}: the manifest's Widevine PSSH box is malformed (its declared box size \
+             does not match its length); the configured Widevine helper requires a \
+             well-formed PSSH box"
+        ));
+    }
+    let mut session = bridge.start().await?;
+    session.check().await?;
+    let result = match session.widevine_start(asin, pssh_box).await? {
+        StartOutcome::Cached(keys) => {
+            session.finish().await?;
+            (keys, KeySource::HelperCache)
+        }
+        StartOutcome::Challenge(challenge) => {
+            let license =
+                request_drmlicense(client, country_code, asin, &challenge.message).await?;
+            let keys = session.content_keys(&license).await?;
+            session.finish().await?;
+            (keys, KeySource::Fresh)
+        }
+    };
+    Ok(result)
+}
+
+/// Where a title's content keys came from — the origin the no-match diagnosis
+/// needs. A helper `cached_keys` reply that misses the track's key id is a
+/// cache mismatch (contract §5), reported differently from a fresh license that
+/// simply held no key for the track.
+#[derive(Clone, Copy)]
+pub(super) enum KeySource {
+    /// A fresh `drmlicense` exchange — the native CDM, or the helper's
+    /// `license_request` → `keys` path.
+    Fresh,
+    /// The external helper's own cache (`cached_keys`).
+    HelperCache,
+}
+
 /// Picks the license key the audio track is encrypted with. AAC-LC licenses
 /// carry two CONTENT keys and the track uses the second, so the position in
-/// the license says nothing — only the key id does.
-fn select_key(keys: Vec<ContentKey>, track_kid: &[u8; 16]) -> Result<ContentKey> {
+/// the license says nothing — only the key id does. `source` shapes the
+/// diagnosis when no key matches.
+fn select_key(
+    keys: Vec<ContentKey>,
+    track_kid: &[u8; 16],
+    source: KeySource,
+) -> Result<ContentKey> {
     let offered = keys.len();
     let mut matching = keys.into_iter().filter(|key| &key.kid == track_kid);
-    let key = matching.next().ok_or_else(|| {
-        anyhow!(
+    let key = matching.next().ok_or_else(|| match source {
+        // Contract §5: a helper `cached_keys` reply that does not cover the
+        // track's key id is a cache mismatch, not a license that held no key —
+        // and triggers no automatic fresh-license attempt.
+        KeySource::HelperCache => anyhow!(
+            "the Widevine helper's cache holds no key for the audio track's key id \
+             ({offered} content key(s) offered): a cache mismatch — no fresh license \
+             was requested"
+        ),
+        KeySource::Fresh => anyhow!(
             "the license holds no key for the audio track's key id \
              ({offered} content key(s) offered)"
-        )
+        ),
     })?;
     if matching.any(|other| *other.key != *key.key) {
         return Err(anyhow!(
@@ -337,7 +462,7 @@ async fn download_cenc_with_key<F, Fut, B, BFut, S, SFut, T>(
 ) -> Result<T>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<ContentKey>>>,
+    Fut: std::future::Future<Output = Result<(Vec<ContentKey>, KeySource)>>,
     B: FnOnce(PairChange) -> BFut,
     BFut: std::future::Future<Output = Result<()>>,
     S: FnOnce(DownloadOutcome, PathBuf, ContentKey) -> SFut,
@@ -354,7 +479,8 @@ where
             Some(sidecar) if sidecar.kid == track_kid => (sidecar, true),
             sidecar => {
                 foreign_sidecar = sidecar.is_some();
-                (select_key(fetch_license_keys().await?, &track_kid)?, false)
+                let (keys, source) = fetch_license_keys().await?;
+                (select_key(keys, &track_kid, source)?, false)
             }
         };
 
@@ -587,8 +713,7 @@ pub(super) async fn download_audio_widevine(
     quality: Quality,
     spatial: bool,
     xhe: bool,
-    cdm: &Cdm,
-    security_level: u8,
+    keys: WidevineKeys<'_>,
     dir: &Path,
     base: &str,
     force: bool,
@@ -598,15 +723,19 @@ pub(super) async fn download_audio_widevine(
     recorded: Option<&RecordedCenc>,
     mp: Option<&MultiProgress>,
 ) -> Result<(Vec<(String, String)>, Option<String>)> {
-    // Atmos needs Widevine L1; an L3 CDM is denied ec+3/ac-4 at drmlicense.
-    let spatial = if spatial && security_level != 1 {
-        eprintln!(
-            "{asin}: Dolby Atmos needs a Widevine L1 device (this CDM is L{security_level}); \
-             downloading stereo instead"
-        );
-        false
-    } else {
-        spatial
+    // Atmos needs Widevine L1; an L3 CDM is denied ec+3/ac-4 at drmlicense, so
+    // the local CDM path downgrades to stereo up front. The external helper
+    // makes no L1 claim (the contract leaves spatial selection separate), so its
+    // request is left as-is for the server to grant or deny.
+    let spatial = match &keys {
+        WidevineKeys::Cdm { security_level, .. } if spatial && *security_level != 1 => {
+            eprintln!(
+                "{asin}: Dolby Atmos needs a Widevine L1 device (this CDM is L{security_level}); \
+                 downloading stereo instead"
+            );
+            false
+        }
+        _ => spatial,
     };
 
     // 1. license -> grant. A Mpeg fallback (podcast / no Widevine asset, e.g.
@@ -706,7 +835,7 @@ pub(super) async fn download_audio_widevine(
             force,
             mp,
         },
-        || license_keys(client, marketplace, asin, cdm, &stream.pssh_init_data),
+        || fetch_keys(client, marketplace, asin, &keys, &stream),
         // What was decrypted from the old pair is not this title's audio
         // (a replaced source) or noise (a wrong key): drop its record
         // before the pair changes, so `--decrypt` regenerates it — in this
@@ -929,6 +1058,7 @@ mod tests {
         fn stream(&self, default_kid: Option<[u8; 16]>) -> WidevineStream {
             WidevineStream {
                 pssh_init_data: Vec::new(),
+                pssh_box: None,
                 content_url: format!("{}/book.mp4", self.server.uri()),
                 content_format: "AAC_44_128".into(),
                 codec: "mp4a.40.2".into(),
@@ -961,7 +1091,7 @@ mod tests {
                 || async {
                     self.license_calls
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(license)
+                    Ok((license, KeySource::Fresh))
                 },
                 |change| async move {
                     // Recorded together with what was on disk at that
@@ -1026,22 +1156,37 @@ mod tests {
 
     #[test]
     fn select_key_goes_by_key_id_not_position() {
-        let chosen = select_key(two_key_license(), &KID_B).unwrap();
+        let chosen = select_key(two_key_license(), &KID_B, KeySource::Fresh).unwrap();
         assert_eq!((chosen.kid, chosen.key[0]), (KID_B, 0x0B));
-        let chosen = select_key(two_key_license(), &KID_A).unwrap();
+        let chosen = select_key(two_key_license(), &KID_A, KeySource::Fresh).unwrap();
         assert_eq!((chosen.kid, chosen.key[0]), (KID_A, 0x0A));
 
-        // No key for the track.
-        let error = select_key(vec![key(KID_A, 1)], &KID_B).err().unwrap();
+        // No key for the track (a fresh license held none).
+        let error = select_key(vec![key(KID_A, 1)], &KID_B, KeySource::Fresh)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("no key for the audio track"));
-        assert!(select_key(Vec::new(), &KID_B).is_err());
+        assert!(select_key(Vec::new(), &KID_B, KeySource::Fresh).is_err());
         // The same key listed twice is fine; two different ones are not.
-        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 1)], &KID_B).is_ok());
-        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 2)], &KID_B).is_err());
+        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 1)], &KID_B, KeySource::Fresh).is_ok());
+        assert!(select_key(vec![key(KID_B, 1), key(KID_B, 2)], &KID_B, KeySource::Fresh).is_err());
         // A key that is not AES-128.
         let mut short = key(KID_B, 1);
         short.key.truncate(15);
-        assert!(select_key(vec![short], &KID_B).is_err());
+        assert!(select_key(vec![short], &KID_B, KeySource::Fresh).is_err());
+    }
+
+    /// A helper `cached_keys` reply that does not cover the track's key id is a
+    /// cache mismatch (contract §5) — diagnosed as such, distinct from a fresh
+    /// license that held no key, and with no fresh-license attempt.
+    #[test]
+    fn helper_cache_without_the_track_key_is_a_cache_mismatch() {
+        let error = select_key(vec![key(KID_A, 1)], &KID_B, KeySource::HelperCache)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("cache mismatch"), "{error}");
+        assert!(error.contains("no fresh license"), "{error}");
     }
 
     #[test]
@@ -1476,7 +1621,7 @@ mod tests {
                 force: false,
                 mp: None,
             },
-            || async { Ok(two_key_license()) },
+            || async { Ok((two_key_license(), KeySource::Fresh)) },
             |_| async { Err(anyhow!("database is locked")) },
             |outcome, path, key| async move { Ok((outcome, path, key)) },
         )
@@ -1509,7 +1654,7 @@ mod tests {
                 force: false,
                 mp: None,
             },
-            || async { Ok(two_key_license()) },
+            || async { Ok((two_key_license(), KeySource::Fresh)) },
             |_| async { Ok(()) },
             |_, path, _| {
                 let lock_dir = &lock_dir;
@@ -1660,7 +1805,7 @@ mod tests {
                 force: false,
                 mp: None,
             },
-            || async { Ok(two_key_license()) },
+            || async { Ok((two_key_license(), KeySource::Fresh)) },
             |_| async { Ok(()) },
             |outcome, path, key| async move { Ok((outcome, path, key)) },
         )

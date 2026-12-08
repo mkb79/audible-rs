@@ -34,7 +34,7 @@ use manage::{
 use material::{
     activation_bytes, cookies_refresh, cookies_remove, cookies_status, fairplay_set,
     parse_activation_method, token_refresh, token_remove, token_status, widevine_fetch,
-    widevine_set,
+    widevine_remove, widevine_set, widevine_set_helper,
 };
 use password::{password_remove, password_set, password_source};
 use status::status;
@@ -381,8 +381,9 @@ impl super::Command for AccountCommand {
             .subcommand(
                 clap::Command::new("widevine")
                     .about(
-                        "Manage the account's Widevine CDM (.wvd) for the Widevine/DASH \
-                         download path (needs an Android-registered account)",
+                        "Manage the account's Widevine key source — a local CDM (.wvd) or an \
+                         external licensing helper — for the Widevine/DASH download path \
+                         (needs an Android-registered account)",
                     )
                     .subcommand_required(true)
                     .arg_required_else_help(true)
@@ -400,13 +401,38 @@ impl super::Command for AccountCommand {
                     )
                     .subcommand(
                         clap::Command::new("set")
-                            .about("Use an existing local .wvd file (BYO): set widevine_cdm")
+                            .about(
+                                "Set the Widevine key source: a local .wvd file, or — with \
+                                 --helper — the licensing helper command",
+                            )
                             .arg(
-                                clap::Arg::new("path")
+                                clap::Arg::new("value")
                                     .required(true)
-                                    .value_name("PATH")
-                                    .help("Path to the local .wvd file"),
+                                    .value_name("PATH|COMMAND")
+                                    .help(
+                                        "A local .wvd path; or, with --helper, the command that \
+                                         runs the external Widevine licensing helper",
+                                    ),
+                            )
+                            .arg(
+                                clap::Arg::new("helper")
+                                    .long("helper")
+                                    .action(clap::ArgAction::SetTrue)
+                                    .help(
+                                        "Treat the value as the Widevine licensing helper command \
+                                         (sets widevine_helper), run through the shell (one process \
+                                         per licensing session, no arguments appended). It is run \
+                                         once now and must answer the Widevine handshake before it \
+                                         is stored.",
+                                    ),
                             ),
+                    )
+                    .subcommand(
+                        clap::Command::new("remove").about(
+                            "Remove the account's Widevine key source from the config \
+                             (widevine_cdm or widevine_helper). Any .wvd file on disk is left \
+                             in place.",
+                        ),
                     ),
             )
             .subcommand(
@@ -509,8 +535,14 @@ impl super::Command for AccountCommand {
                     widevine_fetch(ctx, f.get_one::<String>("url").expect("required")).await
                 }
                 Some(("set", s)) => {
-                    widevine_set(ctx, s.get_one::<String>("path").expect("required")).await
+                    let value = s.get_one::<String>("value").expect("required");
+                    if s.get_flag("helper") {
+                        widevine_set_helper(ctx, value).await
+                    } else {
+                        widevine_set(ctx, value).await
+                    }
                 }
+                Some(("remove", _)) => widevine_remove(ctx).await,
                 _ => unreachable!("subcommand required"),
             },
             Some(("fairplay", sub)) => match sub.subcommand() {

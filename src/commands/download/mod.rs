@@ -96,8 +96,8 @@ impl super::Command for DownloadCommand {
             .long_about(format!(
                 "Download owned titles (aaxc, chapters, cover, pdf), with resume. \
                  Streaming-only titles (no aaxc asset) automatically use the Widevine/DASH \
-                 path when a CDM is configured (see `account widevine`); force it with \
-                 --widevine.\n\n{}",
+                 path when a Widevine key source — a CDM or a licensing helper — is \
+                 configured (see `account widevine`); force it with --widevine.\n\n{}",
                 crate::config::filename_template::help_text()
             ));
         // Selection group heads the help: the shared --asin/--title source
@@ -251,8 +251,9 @@ impl super::Command for DownloadCommand {
                     .long("widevine")
                     .action(ArgAction::SetTrue)
                     .help(
-                        "Force the Widevine/DASH path (needs a configured CDM + Android \
-                         account). Streaming-only titles use it automatically.",
+                        "Force the Widevine/DASH path (needs an Android account and a \
+                         configured Widevine key source: a CDM or a licensing helper, see \
+                         `account widevine`). Streaming-only titles use it automatically.",
                     ),
             )
             .arg(
@@ -454,12 +455,35 @@ impl super::Command for DownloadCommand {
 
         // Widevine/DASH path (AUD-56e): `--widevine` forces it; otherwise it is
         // an automatic fallback for streaming-only titles with no aaxc asset.
-        // The CDM is loaded once and shared; absent = only aaxc titles work.
+        // The key source — a local CDM (.wvd) or an external licensing helper —
+        // is loaded once and shared; absent = only aaxc titles work. An account
+        // configures at most one; a hand-edited config with both is refused
+        // rather than silently picking one.
         let spatial = matches.get_flag("spatial");
         let cdm = widevine::load_cdm(ctx).ok();
-        if force_widevine && cdm.is_none() {
-            // Surface the real reason (no CDM configured) instead of per-item.
-            widevine::load_cdm(ctx)?;
+        let wv_bridge = widevine::load_helper_bridge(ctx).ok();
+        if cdm.is_some() && wv_bridge.is_some() {
+            bail!(
+                "this account has both a Widevine CDM (.wvd) and a Widevine helper configured \
+                 — remove one with `account widevine remove`"
+            );
+        }
+        if force_widevine && cdm.is_none() && wv_bridge.is_none() {
+            // Surface the specific reason up front rather than per item: a
+            // configured-but-unloadable source reports its own fault; otherwise
+            // name both ways to configure one.
+            let account = ctx.account()?;
+            if account.widevine_cdm.is_some() {
+                widevine::load_cdm(ctx)?;
+            }
+            if account.widevine_helper.is_some() {
+                widevine::load_helper_bridge(ctx)?;
+            }
+            bail!(
+                "`--widevine` needs a Widevine key source — configure a CDM with \
+                 `account widevine fetch <URL>` or `account widevine set <PATH>`, or a \
+                 licensing helper with `account widevine set --helper <COMMAND>`"
+            );
         }
         // FairPlay/HLS path: `--fairplay` only (never automatic), so the helper
         // is loaded just when forced — surfacing a missing one up front.
@@ -490,6 +514,7 @@ impl super::Command for DownloadCommand {
             spatial,
             fairplay: force_fairplay,
             cdm: cdm.as_ref(),
+            wv_bridge: wv_bridge.as_ref(),
             fp_bridge: fp_bridge.as_ref(),
             external: &external,
             mp: multi.as_ref(),
