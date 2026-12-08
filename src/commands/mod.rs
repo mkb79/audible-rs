@@ -18,6 +18,7 @@ pub mod download;
 #[cfg(target_os = "macos")]
 pub mod fairplay;
 pub(crate) mod hosts;
+pub(crate) mod interrupt;
 pub mod items;
 
 /// Splits a comma-separated value into trimmed, non-empty items — the

@@ -202,6 +202,26 @@ impl Process {
     }
 }
 
+/// Ends the helper's whole process group on Unix when the process is dropped,
+/// so a helper the shell forked is not orphaned past the deadline (AUD-347 B).
+/// The group was created in [`Session::start`] and is led by the shell, whose
+/// pid is the group id. Only a still-running child is signalled: a child a
+/// clean [`Process::finish`] (or [`Process::exit_error`]) has already reaped
+/// reports no pid, so nothing is sent. `kill_on_drop` still reaps the shell;
+/// this adds the rest of the group. Windows uses `kill_tree` instead.
+#[cfg(unix)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        let Some(pid) = self.child.id() else { return };
+        let Ok(pgid) = i32::try_from(pid) else { return };
+        // SAFETY: `kill(2)` with no borrowed state; `-pgid` targets the process
+        // group the child leads, which `Session::start` created for it.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
 /// A single helper process. Dropping the session terminates a still-running child.
 pub struct Session {
     process: Option<Process>,
@@ -211,6 +231,15 @@ impl Session {
     /// Start the supplied executable and arguments once. No shell or mode argument
     /// is added. A fresh request deadline starts with each call to [`Self::exchange`].
     pub fn start(mut command: Command) -> Result<Self, BridgeError> {
+        // Put the helper in its own process group, so the drop path can signal
+        // the whole group. When the configured command is not exec-replaced (it
+        // carries an env-var prefix, say) the shell stays the parent and forks
+        // the real helper; `kill_on_drop` alone reaps only the shell and would
+        // orphan that helper past the deadline (AUD-347 B). The group leader is
+        // the shell, so its pid is the group id the `Drop` for `Process`
+        // signals. Windows tracks the same cleanup via `kill_tree` (AUD-340).
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -252,7 +281,9 @@ impl Session {
             // output pipe open and keep tokio's blocking reader parked, which
             // stalls the runtime at shutdown; end the whole tree while the
             // shell is still alive so that read can finish (AUD-340).
-            // `kill_on_drop` ends the shell itself as `process` drops here.
+            // `kill_on_drop` ends the shell itself as `process` drops here; on
+            // Unix that drop also ends the shell's process group, so a forked
+            // helper is not left orphaned past the deadline (AUD-347 B).
             Err(elapsed) => {
                 #[cfg(windows)]
                 kill_tree(process.child.id()).await;
@@ -281,8 +312,9 @@ impl Session {
 /// alone leaves the program it launched holding the output pipe open, which
 /// keeps tokio's blocking reader parked and stalls the runtime at shutdown
 /// (AUD-340); `/T` ends the whole tree. Best effort: if `taskkill` cannot run,
-/// nothing changes. Unix needs none of this — its child reads are truly async,
-/// and `kill_on_drop` plus pipe closure suffice.
+/// nothing changes. Unix needs none of this reader-unparking dance — its child
+/// reads are truly async — but it still ends the helper's process group when the
+/// process drops; see the `Drop` for [`Process`].
 ///
 /// Bounded by its own deadline: a wedged `taskkill` must not keep the pending
 /// `Timeout` from ever reaching the caller. If that deadline fires, the dropped
@@ -474,5 +506,113 @@ mod tests {
             session.exchange(&ping()).await,
             Err(BridgeError::Closed)
         ));
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        // A process the group signal killed may briefly linger as an unreaped
+        // zombie, for which `kill(pid, 0)` still succeeds; count a zombie as gone
+        // so the test does not hinge on how fast the reaper runs (a container's
+        // PID 1 may be no reaper at all). `/proc` is Linux-only; elsewhere fall
+        // back to the bare liveness probe.
+        #[cfg(target_os = "linux")]
+        {
+            // Read as bytes: `comm` is arbitrary and need not be UTF-8, so
+            // `read_to_string` could fail on a valid entry.
+            match std::fs::read(format!("/proc/{pid}/stat")) {
+                // `stat` is `pid (comm) state …`; `comm` may hold spaces or
+                // parens, so take the state as the first non-space byte after
+                // the last ')'. 'Z' is a zombie — dead, awaiting reaping.
+                Ok(stat) => {
+                    let state = stat
+                        .iter()
+                        .rposition(|&b| b == b')')
+                        .map(|close| &stat[close + 1..])
+                        .and_then(|rest| rest.iter().find(|&&b| b != b' '));
+                    !matches!(state, None | Some(&b'Z'))
+                }
+                // Only a missing entry means reaped, so gone. Any other error is
+                // unexpected; treat the process as still present rather than
+                // risk passing the cleanup assertion on a live helper.
+                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_session_kills_a_shell_forked_helper() {
+        // The shell is not exec-replaced: it forks a background "helper" (a long
+        // sleep) and reports that child's pid, then waits. `kill_on_drop` would
+        // reap only the shell and leave the forked helper running; the process
+        // group `start` creates lets the drop take the whole group (AUD-347 B).
+        let mut session = shell(
+            r#"sleep 300 & printf '{"version":1,"message":"pong","data":{"pid":%d}}\n' "$!"; read -r _"#,
+        );
+        let reply = session.exchange(&ping()).await.unwrap();
+        let pid = reply
+            .data
+            .get("pid")
+            .and_then(Value::as_i64)
+            .expect("pid in reply") as i32;
+        assert!(process_alive(pid), "the forked helper should be running");
+
+        drop(session);
+
+        // The group SIGKILL is synchronous in `Drop`, but the kernel still needs
+        // a moment to tear the process down and reap it, so poll briefly. Without
+        // the group kill the sleep would outlive the session for its full 300 s.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !process_alive(pid),
+            "the forked helper survived the session drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_future_that_owns_the_session_kills_the_group() {
+        // The interrupt guard cancels work by letting another `select!` arm win,
+        // which drops the work future. When that future owns the helper session,
+        // the drop must end the helper's process group — the mechanism the
+        // download / `until_signal` path relies on (AUD-347 B). Shown here
+        // without raising a real signal, which would be process-wide.
+        let mut session = shell(
+            r#"sleep 300 & printf '{"version":1,"message":"pong","data":{"pid":%d}}\n' "$!"; read -r _"#,
+        );
+        let reply = session.exchange(&ping()).await.unwrap();
+        let pid = reply
+            .data
+            .get("pid")
+            .and_then(Value::as_i64)
+            .expect("pid in reply") as i32;
+        assert!(process_alive(pid), "the forked helper should be running");
+
+        // `parked` owns the session and never completes; the ready arm wins, so
+        // `select!` drops `parked` — and the session with it — a cancellation.
+        let parked = async move {
+            let _session = session;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = parked => unreachable!("the parked future never completes"),
+            _ = std::future::ready(()) => {}
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !process_alive(pid),
+            "the forked helper survived cancellation of the owning future"
+        );
     }
 }

@@ -500,7 +500,7 @@ impl super::Command for DownloadCommand {
         let total = asins.len();
         let single = total == 1;
 
-        let mut counters = Counters::default();
+        let counters = Counters::default();
         // A persistent summary line (item count + per-kind counters) above
         // the per-transfer bars.
         let summary = multi.as_ref().map(|m| {
@@ -517,43 +517,54 @@ impl super::Command for DownloadCommand {
         // future yields its result so the consumer can aggregate and refresh
         // the summary as items complete.
         let plan_ref = &plan;
-        let mut stream = futures::stream::iter(asins)
-            .map(|asin| async move {
-                let result = download_one(ctx, client, &asin, plan_ref).await;
-                (asin, result)
-            })
-            .buffer_unordered(jobs);
-
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        while let Some((asin, result)) = stream.next().await {
-            match result {
-                Ok(written) => {
-                    for (kind, path) in written {
-                        counters.bump(&kind);
-                        rows.push(vec![asin.clone(), kind, path]);
-                    }
-                }
-                // A single explicit target keeps the old behavior: propagate.
-                Err(error) if single => return Err(error),
-                // In a batch one bad item must not abort the rest; warn
-                // (without clobbering the bars) and fail at the end.
-                Err(error) => {
-                    let line = format!("error for {asin}: {error:#}");
-                    match multi.as_ref() {
-                        Some(m) => {
-                            let _ = m.println(line);
+        let summary_ref = summary.as_ref();
+        let multi_ref = multi.as_ref();
+        // Consume the worker stream under an interrupt guard. The stream owns
+        // every in-flight `download_one`, and each of those may hold a helper
+        // `Session`; building it inside this future means a Ctrl-C or SIGTERM
+        // cancels the future, drops the stream, and ends each helper's process
+        // group — rather than orphaning a hung one when the default signal
+        // action kills the CLI without running destructors (AUD-347 B).
+        let (counters, mut rows) = crate::commands::interrupt::until_signal(async move {
+            let mut counters = counters;
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            let mut stream = futures::stream::iter(asins)
+                .map(|asin| async move {
+                    let result = download_one(ctx, client, &asin, plan_ref).await;
+                    (asin, result)
+                })
+                .buffer_unordered(jobs);
+            while let Some((asin, result)) = stream.next().await {
+                match result {
+                    Ok(written) => {
+                        for (kind, path) in written {
+                            counters.bump(&kind);
+                            rows.push(vec![asin.clone(), kind, path]);
                         }
-                        None => eprintln!("{line}"),
                     }
-                    counters.failed += 1;
+                    // A single explicit target keeps the old behavior: propagate.
+                    Err(error) if single => return Err(error),
+                    // In a batch one bad item must not abort the rest; warn
+                    // (without clobbering the bars) and fail at the end.
+                    Err(error) => {
+                        let line = format!("error for {asin}: {error:#}");
+                        match multi_ref {
+                            Some(m) => {
+                                let _ = m.println(line);
+                            }
+                            None => eprintln!("{line}"),
+                        }
+                        counters.failed += 1;
+                    }
+                }
+                counters.items_done += 1;
+                if let Some(bar) = summary_ref {
+                    bar.set_message(summary_line(&counters, total));
                 }
             }
-            counters.items_done += 1;
-            if let Some(bar) = &summary {
-                bar.set_message(summary_line(&counters, total));
-            }
-        }
-        drop(stream);
+            Ok((counters, rows))
+        })
+        .await?;
         if let Some(bar) = &summary {
             bar.finish_and_clear();
         }
