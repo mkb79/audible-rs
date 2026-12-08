@@ -382,7 +382,13 @@ pub(super) async fn widevine_set_helper(ctx: &Ctx, command: &str) -> Result<()> 
     ensure_android(ctx).await?;
     // Verify the command answers the Widevine handshake before storing it.
     // Nothing about the helper is persisted beyond the command itself.
-    crate::commands::download::widevine::check_helper(command).await?;
+    // Under the interrupt guard so a Ctrl-C/SIGTERM during the probe cancels it
+    // and ends the helper's process group instead of orphaning it (AUD-347 B),
+    // matching `fairplay_set`.
+    crate::commands::interrupt::until_signal(crate::commands::download::widevine::check_helper(
+        command,
+    ))
+    .await?;
     set_widevine_helper(ctx, &account, command)?;
     eprintln!("set widevine_helper");
     Ok(())
