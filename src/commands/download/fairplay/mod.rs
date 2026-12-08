@@ -215,7 +215,7 @@ pub(super) async fn download_audio_fairplay(
                 let mut session = bridge.start().await?;
                 session.check().await?;
                 let fpkey = match session
-                    .fairplay_start(serial, &stream.content_id, &grant.certificate)
+                    .fairplay_start(serial, &stream.content_id, &grant.certificate, asin)
                     .await?
                 {
                     StartOutcome::Cached(fpkey) => {
