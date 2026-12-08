@@ -355,6 +355,24 @@ fn set_fairplay_helper(ctx: &Ctx, account: &str, command: &str) -> Result<()> {
     Ok(())
 }
 
+/// `account fairplay remove` — clear the account's FairPlay licensing helper
+/// (`fairplay_helper`) from the config. Config-only, mirroring
+/// `account widevine remove`: the helper is an external command, so there is
+/// nothing of ours on disk to remove.
+pub(super) async fn fairplay_remove(ctx: &Ctx) -> Result<()> {
+    let account = ctx.account_name()?;
+    if ctx.account()?.fairplay_helper.is_none() {
+        eprintln!("no FairPlay helper was configured — nothing to remove");
+        return Ok(());
+    }
+    unset_account_key(ctx, &account, "fairplay_helper")?;
+    eprintln!(
+        "removed fairplay_helper (config only — the helper is an external command, \
+         nothing on disk to remove)"
+    );
+    Ok(())
+}
+
 /// `account widevine set --helper <COMMAND>` — record the command that runs the
 /// external Widevine licensing helper, the Widevine/DASH key source as an
 /// alternative to a local `.wvd` CDM. The command is stored verbatim and later

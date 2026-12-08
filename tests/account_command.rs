@@ -437,3 +437,47 @@ async fn fairplay_set_rejects_a_non_iphone_account() {
     let config = Config::load(&dir.path().join("config.toml")).unwrap();
     assert!(config.accounts["android"].fairplay_helper.is_none());
 }
+
+/// `account fairplay remove` clears a configured helper from the config
+/// (config-only, mirroring `account widevine remove`). Set it first through the
+/// handshake stand-in, then remove it and confirm the key is gone.
+#[tokio::test]
+async fn fairplay_remove_clears_a_configured_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_account(dir.path(), "iphone").await;
+
+    let helper = if cfg!(windows) {
+        r#"echo {"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}& sort >nul"#
+    } else {
+        r#"printf '{"version":1,"message":"check_ok","data":{"api":"fairplay","contract":1,"capabilities":[]}}\n'; cat >/dev/null"#
+    };
+
+    run(dir.path(), &["fairplay", "set", helper])
+        .await
+        .expect("fairplay set must accept an iPhone-registered account");
+
+    run(dir.path(), &["fairplay", "remove"])
+        .await
+        .expect("fairplay remove must succeed when a helper is configured");
+
+    let config = Config::load(&dir.path().join("config.toml")).unwrap();
+    assert!(
+        config.accounts["iphone"].fairplay_helper.is_none(),
+        "fairplay remove must clear the stored helper",
+    );
+}
+
+/// `account fairplay remove` with nothing configured succeeds and leaves the
+/// config unchanged — there is no helper to remove and it is not an error.
+#[tokio::test]
+async fn fairplay_remove_is_a_no_op_when_nothing_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_account(dir.path(), "iphone").await;
+
+    run(dir.path(), &["fairplay", "remove"])
+        .await
+        .expect("fairplay remove must succeed when no helper is configured");
+
+    let config = Config::load(&dir.path().join("config.toml")).unwrap();
+    assert!(config.accounts["iphone"].fairplay_helper.is_none());
+}

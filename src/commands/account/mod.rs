@@ -32,9 +32,9 @@ use manage::{
     marketplaces_remove, marketplaces_set_default, remove, rename, set_default, unlock,
 };
 use material::{
-    activation_bytes, cookies_refresh, cookies_remove, cookies_status, fairplay_set,
-    parse_activation_method, token_refresh, token_remove, token_status, widevine_fetch,
-    widevine_remove, widevine_set, widevine_set_helper,
+    activation_bytes, cookies_refresh, cookies_remove, cookies_status, fairplay_remove,
+    fairplay_set, parse_activation_method, token_refresh, token_remove, token_status,
+    widevine_fetch, widevine_remove, widevine_set, widevine_set_helper,
 };
 use password::{password_remove, password_set, password_source};
 use status::status;
@@ -458,6 +458,12 @@ impl super::Command for AccountCommand {
                                          the FairPlay handshake before it is stored.",
                                     ),
                             ),
+                    )
+                    .subcommand(
+                        clap::Command::new("remove").about(
+                            "Remove the account's FairPlay licensing helper (fairplay_helper) \
+                             from the config. Config-only; nothing on disk is removed.",
+                        ),
                     ),
             )
     }
@@ -549,6 +555,7 @@ impl super::Command for AccountCommand {
                 Some(("set", s)) => {
                     fairplay_set(ctx, s.get_one::<String>("command").expect("required")).await
                 }
+                Some(("remove", _)) => fairplay_remove(ctx).await,
                 _ => unreachable!("subcommand required"),
             },
             Some(("activation-bytes", sub)) => {
