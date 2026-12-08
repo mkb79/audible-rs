@@ -114,7 +114,11 @@ impl WidevineBridge {
     /// the one process, since the helper keeps the per-title provider session in
     /// its own memory between messages.
     pub(crate) async fn start(&self) -> Result<WidevineSession> {
-        let command = crate::config::ctx::shell(&self.command);
+        // Launch through `helper_shell`, which strips the crate's own secret env
+        // vars (AUDIBLE_AUTH_PASSWORD*, NEW_AUTH_PASSWORD, BROKER_TOKEN) from the
+        // child, so the external helper never inherits them (AUD-347 A). The
+        // FairPlay bridge launches the same way.
+        let command = crate::config::ctx::helper_shell(&self.command);
         let session = Session::start(command).map_err(map_bridge_error)?;
         Ok(WidevineSession {
             session,
