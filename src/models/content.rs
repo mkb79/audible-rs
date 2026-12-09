@@ -86,7 +86,8 @@ pub struct DownloadLicense {
     pub content_size: Option<u64>,
     /// Companion PDF URL, if any.
     pub pdf_url: Option<String>,
-    /// Whether an encrypted voucher (`license_response`) is present.
+    /// Whether an encrypted voucher (`license_response`) is present: a
+    /// non-blank string, so a `null` or empty value is no voucher.
     pub has_voucher: bool,
     /// The raw encrypted voucher string (decrypted by `crypto`, M3
     /// commit 2).
@@ -116,6 +117,7 @@ impl DownloadLicense {
         };
 
         let reference = ContentReference::parse(license);
+        let voucher_raw = str_at(license, &["license_response"]);
         Some(Self {
             status_code: license
                 .get("status_code")
@@ -136,8 +138,10 @@ impl DownloadLicense {
             sku: reference.sku,
             content_size: reference.content_size,
             pdf_url: pdf_url_from_license(license, metadata),
-            has_voucher: license.get("license_response").is_some(),
-            voucher_raw: str_at(license, &["license_response"]),
+            has_voucher: voucher_raw
+                .as_deref()
+                .is_some_and(|voucher| !voucher.trim().is_empty()),
+            voucher_raw,
             denial_message: license
                 .get("message")
                 .filter(|_| license.get("status_code").and_then(Value::as_str) == Some("Denied"))
@@ -222,15 +226,24 @@ impl DownloadLicense {
 
 /// The companion-PDF URL of a licenserequest response (audit 2026-07-17,
 /// D6): `content_metadata.pdf_url`, else the `content_license` top-level
-/// `pdf_url`. One home for the aaxc [`DownloadLicense::from_response`] and
-/// the Widevine grant parser, which each walked it. `license` is the
-/// `content_license` object; `metadata` is its `content_metadata`.
+/// `pdf_url` — the first of the two that holds a non-blank string, so a
+/// `null` or blank nested value does not hide the top-level one. One home
+/// for the aaxc [`DownloadLicense::from_response`] and the streaming grant
+/// parsers. `license` is the `content_license` object; `metadata` is its
+/// `content_metadata`.
 pub fn pdf_url_from_license(license: &Value, metadata: Option<&Value>) -> Option<String> {
     metadata
-        .and_then(|m| m.get("pdf_url"))
-        .or_else(|| license.get("pdf_url"))
-        .and_then(Value::as_str)
+        .and_then(pdf_url_in)
+        .or_else(|| pdf_url_in(license))
         .map(str::to_owned)
+}
+
+/// `object.pdf_url` when it is a non-blank string.
+fn pdf_url_in(object: &Value) -> Option<&str> {
+    object
+        .get("pdf_url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
 }
 
 /// A decrypted aaxc voucher: the content `key`/`iv` (hex) plus the full
@@ -269,6 +282,47 @@ pub enum VoucherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `null` or blank `license_response` is no voucher.
+    #[test]
+    fn has_voucher_needs_a_non_blank_voucher() {
+        let has_voucher = |voucher: Value| {
+            DownloadLicense::from_response(serde_json::json!({
+                "content_license": { "status_code": "Granted", "license_response": voucher }
+            }))
+            .unwrap()
+            .has_voucher
+        };
+        assert!(has_voucher("BASE64VOUCHER==".into()));
+        assert!(!has_voucher(Value::Null));
+        assert!(!has_voucher("".into()));
+        assert!(!has_voucher(" ".into()));
+        assert!(
+            !DownloadLicense::from_response(serde_json::json!({ "content_license": {} }))
+                .unwrap()
+                .has_voucher
+        );
+    }
+
+    /// A `null` or blank nested `pdf_url` does not hide the top-level one,
+    /// and the nested one wins when both are set.
+    #[test]
+    fn pdf_url_falls_back_past_a_null_or_blank_nested_value() {
+        let license = serde_json::json!({ "pdf_url": "https://x/top.pdf" });
+        for nested in [serde_json::Value::Null, "".into(), "  ".into()] {
+            let metadata = serde_json::json!({ "pdf_url": nested });
+            assert_eq!(
+                pdf_url_from_license(&license, Some(&metadata)).as_deref(),
+                Some("https://x/top.pdf")
+            );
+        }
+        let metadata = serde_json::json!({ "pdf_url": "https://x/nested.pdf" });
+        assert_eq!(
+            pdf_url_from_license(&license, Some(&metadata)).as_deref(),
+            Some("https://x/nested.pdf")
+        );
+        assert_eq!(pdf_url_from_license(&serde_json::json!({}), None), None);
+    }
     use serde_json::json;
 
     #[test]

@@ -723,20 +723,14 @@ pub(super) async fn download_audio_widevine(
     recorded: Option<&RecordedCenc>,
     mp: Option<&MultiProgress>,
 ) -> Result<(Vec<(String, String)>, Option<String>)> {
-    // Atmos needs Widevine L1; an L3 CDM is denied ec+3/ac-4 at drmlicense, so
-    // the local CDM path downgrades to stereo up front. The external helper
-    // makes no L1 claim (the contract leaves spatial selection separate), so its
-    // request is left as-is for the server to grant or deny.
-    let spatial = match &keys {
-        WidevineKeys::Cdm { security_level, .. } if spatial && *security_level != 1 => {
-            eprintln!(
-                "{asin}: Dolby Atmos needs a Widevine L1 device (this CDM is L{security_level}); \
-                 downloading stereo instead"
-            );
-            false
-        }
-        _ => spatial,
+    // Atmos needs Widevine L1: a CDM below L1 asks for stereo up front, the
+    // external helper's request stays as asked. Shared with the
+    // `--license-only` probe, so it offers what this request offers.
+    let cdm_level = match &keys {
+        WidevineKeys::Cdm { security_level, .. } => Some(*security_level),
+        WidevineKeys::Helper(_) => None,
     };
+    let spatial = super::route::widevine_spatial(ctx, asin, spatial, cdm_level);
 
     // 1. license -> grant. A Mpeg fallback (podcast / no Widevine asset, e.g.
     // `--widevine` forced on a podcast) is a plain MP3 — download it directly.

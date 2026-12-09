@@ -1,6 +1,6 @@
 //! License lifecycle for the aaxc path: reuse of stored, still-valid
-//! grants; fresh `licenserequest`s; persistence; and the `--license-only`
-//! report.
+//! grants; fresh `licenserequest`s; and persistence. The `--license-only`
+//! probe lives in `probe`.
 
 use anyhow::Result;
 
@@ -157,79 +157,6 @@ pub(super) async fn persist_license(
     db.upsert_license(marketplace.to_owned(), grant)
         .await
         .with_context(context)
-}
-
-/// `--license-only`: print the grant without downloading; also probes
-/// the voucher decrypt without ever printing the content key.
-pub(super) fn print_license(
-    ctx: &Ctx,
-    client: &crate::api::client::Client,
-    license: &DownloadLicense,
-) -> Result<()> {
-    if !license.is_granted() {
-        eprintln!(
-            "license denied: {}",
-            license
-                .denial_message
-                .as_deref()
-                .unwrap_or("no reason given")
-        );
-    }
-    let voucher_state = if !license.has_voucher {
-        "-".to_owned()
-    } else {
-        match (
-            client.device_type(),
-            client.device_serial(),
-            client.customer_id(),
-        ) {
-            (Some(dt), Some(ds), Some(cid)) => match license.decrypt_voucher(dt, ds, cid) {
-                Ok(_voucher) => "decrypted".to_owned(),
-                Err(error) => format!("failed ({error})"),
-            },
-            _ => "missing device/customer data in auth file".to_owned(),
-        }
-    };
-    ctx.print(&Output::KeyValue(vec![
-        ("asin".into(), license.asin.clone()),
-        ("status".into(), license.status_code.clone()),
-        (
-            "drm_type".into(),
-            license.drm_type.clone().unwrap_or_else(|| "-".into()),
-        ),
-        (
-            "content_format".into(),
-            license.content_format.clone().unwrap_or_else(|| "-".into()),
-        ),
-        (
-            "size_bytes".into(),
-            license
-                .content_size
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "-".into()),
-        ),
-        ("has_voucher".into(), license.has_voucher.to_string()),
-        ("voucher".into(), voucher_state),
-        (
-            "pdf_url".into(),
-            if license.pdf_url.is_some() {
-                "yes"
-            } else {
-                "-"
-            }
-            .into(),
-        ),
-        (
-            "download_url".into(),
-            if license.offline_url.is_some() {
-                "yes"
-            } else {
-                "-"
-            }
-            .into(),
-        ),
-    ]));
-    Ok(())
 }
 
 #[cfg(test)]

@@ -189,9 +189,10 @@ impl Ctx {
 
     /// `api`'s documented failure-with-body (AUD-279): the server answered
     /// a non-2xx whose body is the valuable part — the envelope carries
-    /// `error` **and** the body under `result`. The one caller pairs it
-    /// with a `bail!`, so the exit code stays honest; the printed-flag
-    /// keeps the dispatch boundary from emitting a second envelope.
+    /// `error` **and** the body under `result`. Each caller pairs it with
+    /// a returned error, so the exit code stays honest; the printed-flag
+    /// keeps the dispatch boundary from emitting a second envelope. Also
+    /// the JSON half of [`Ctx::print_with_error`].
     pub fn print_json_error_with_result(&self, message: &str, result: serde_json::Value) {
         if self.output != OutputFormat::Json {
             return;
@@ -204,6 +205,20 @@ impl Ctx {
         }
         let warnings = std::mem::take(&mut *self.warnings.lock().expect("warnings mutex"));
         output::print_envelope(Some(message), &warnings, result);
+    }
+
+    /// Prints a payload that comes with a failure: a batch in which some
+    /// items failed, or a probe whose answer is a denial. The human formats
+    /// print the payload as usual (the error reaches stderr at the dispatch
+    /// boundary); `-o json` puts `error` **and** the payload in the one
+    /// envelope, so a consumer sees both. Pair it with returning that error,
+    /// so the exit code stays honest.
+    pub fn print_with_error(&self, output: &Output, message: &str) {
+        if self.output == OutputFormat::Json {
+            self.print_json_error_with_result(message, output::result_value(output));
+        } else {
+            self.print(output);
+        }
     }
 
     /// The loaded (validated) config.
@@ -650,6 +665,42 @@ pub(crate) fn helper_shell(command: &str) -> tokio::process::Command {
     let mut cmd = shell(command);
     deny_inherited_credentials(&mut cmd);
     cmd
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn ctx(format: OutputFormat) -> (tempfile::TempDir, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default())
+            .unwrap()
+            .with_output(format);
+        (dir, ctx)
+    }
+
+    /// A payload printed with its error owns the run's one envelope: it
+    /// takes the warnings along and sets the printed flag, so the dispatch
+    /// boundary's failure envelope that follows is a no-op, and the error is
+    /// not lost to an `error: null` payload envelope either.
+    #[test]
+    fn a_payload_printed_with_its_error_owns_the_envelope() {
+        for format in [OutputFormat::Json, OutputFormat::Table] {
+            let (_dir, ctx) = ctx(format);
+            ctx.warn("spatial_downgraded", "B0: requesting stereo instead");
+            ctx.print_with_error(
+                &Output::KeyValue(vec![("asin".into(), "B0".into())]),
+                "license denied: not covered",
+            );
+            assert!(ctx.printed.load(Ordering::Relaxed), "{format:?}");
+            assert!(
+                ctx.warnings.lock().unwrap().is_empty(),
+                "the warnings went into the envelope ({format:?})"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

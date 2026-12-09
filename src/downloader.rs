@@ -896,6 +896,7 @@ mod tests {
                     "content_reference": {
                         "acr": "CR!ABC", "version": "42", "sku": "SKU1",
                         "file_version": "1",
+                        "content_format": "M4A_XHE",
                         "content_size_in_bytes": 123,
                     }
                 },
@@ -906,6 +907,9 @@ mod tests {
         match grant {
             WidevineGrant::Widevine(license) => {
                 assert_eq!(license.mpd_url, "https://mpd.example/manifest.mpd");
+                // The grant's own format statement, which `--license-only`
+                // reports (the download names files from the MPD instead).
+                assert_eq!(license.content_format.as_deref(), Some("M4A_XHE"));
                 assert_eq!(
                     license.pdf_url.as_deref(),
                     Some("https://cds.example/companion.pdf")
@@ -1035,6 +1039,7 @@ mod tests {
             version: Some("42".into()),
             sku: None,
             file_version: Some("1".into()),
+            content_format: Some("M4A_XHE".into()),
             content_size: Some(20),
             expiration_date: Some("3000-01-01T00:00:00Z".into()),
             pdf_url: Some("https://cdn.example/SECRET-TOKEN/book.pdf".into()),
@@ -1043,6 +1048,7 @@ mod tests {
             offline_url: "https://cdn.example/SECRET-TOKEN/book.mp3".into(),
             content_format: "MPEG".into(),
             content_size: None,
+            pdf_url: Some("https://cdn.example/SECRET-TOKEN/book.pdf".into()),
         };
         let printed = format!("{license:?} {license:#?} {mpeg:?}");
         assert!(!printed.contains("SECRET-TOKEN"), "{printed}");
@@ -1409,6 +1415,11 @@ pub struct WidevineLicense {
     pub sku: Option<String>,
     /// File revision of the content (`content_reference.file_version`).
     pub file_version: Option<String>,
+    /// Server content format as the grant states it
+    /// (`content_reference.content_format`, e.g. `M4A_XHE`). The download
+    /// names and records the format the MPD declares; this is what the
+    /// grant itself says, for the `--license-only` probe.
+    pub content_format: Option<String>,
     /// Size of the encrypted media in bytes as the license states it. The
     /// file the CDN serves is larger (it adds the segment index), so this
     /// is a diagnostic value, not the transfer's completion criterion.
@@ -1429,6 +1440,7 @@ impl std::fmt::Debug for WidevineLicense {
             .field("version", &self.version)
             .field("sku", &self.sku)
             .field("file_version", &self.file_version)
+            .field("content_format", &self.content_format)
             .field("content_size", &self.content_size)
             .field("expiration_date", &self.expiration_date)
             .field("pdf_url", &self.pdf_url.as_ref().map(|_| "<signed URL>"))
@@ -1442,6 +1454,7 @@ impl std::fmt::Debug for MpegGrant {
             .field("offline_url", &"<signed URL>")
             .field("content_format", &self.content_format)
             .field("content_size", &self.content_size)
+            .field("pdf_url", &self.pdf_url.as_ref().map(|_| "<signed URL>"))
             .finish()
     }
 }
@@ -1473,6 +1486,9 @@ pub struct MpegGrant {
     pub content_format: String,
     /// File size in bytes, if known.
     pub content_size: Option<u64>,
+    /// Companion PDF URL, if the answer carries one. The download does not
+    /// use it; `--license-only` reports its presence.
+    pub pdf_url: Option<String>,
 }
 
 /// What a `[Widevine, Mpeg]` licenserequest granted. Widevine titles get a CENC
@@ -1567,6 +1583,7 @@ fn parse_widevine_grant(
             version: reference.version,
             sku: reference.sku,
             file_version: reference.file_version,
+            content_format: reference.content_format,
             content_size,
             expiration_date: license["expiration_date"].as_str().map(str::to_owned),
             // Same `pdf_url` rule as the aaxc path (content_metadata,
@@ -1583,6 +1600,7 @@ fn parse_widevine_grant(
                 .content_format
                 .unwrap_or_else(|| "MPEG".to_owned()),
             content_size,
+            pdf_url: crate::models::content::pdf_url_from_license(license, Some(metadata)),
         })),
         _ => Err(ApiError::LicenseResponse(asin.to_owned())),
     }
