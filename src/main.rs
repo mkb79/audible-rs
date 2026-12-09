@@ -88,8 +88,9 @@ async fn main() -> anyhow::Result<()> {
         if command.name() == name {
             let result = command.run(&ctx, sub_matches).await;
             // The dispatch boundary completes the envelope contract
-            // (AUD-279): a failure emits `error` + `result: null`, a
-            // success without a payload the empty envelope — so every
+            // (AUD-279): a failure emits `error` set, a success without a
+            // printed payload its envelope; `result` is the payload the
+            // run held (`Ctx::print_pending`), or `null` — so every
             // command answers `-o json` with exactly one envelope. Both
             // are no-ops if the run printed (or declared raw) stdout;
             // stderr + exit code behave as always.

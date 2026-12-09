@@ -112,14 +112,19 @@ pub(super) async fn orphans(ctx: &Ctx, args: &clap::ArgMatches) -> Result<()> {
         return Ok(());
     }
 
-    ctx.print(&Output::table(
-        vec!["size", "orphaned path"],
-        scan.orphans
-            .iter()
-            .map(|(path, size)| vec![human_size(*size), path.display().to_string()])
-            .collect(),
-    ));
-    eprintln!(
+    // A preview: with --remove the run may still fail at the confirmation,
+    // and `-o json` then carries the list next to the error.
+    ctx.print_preview(
+        &Output::table(
+            vec!["size", "orphaned path"],
+            scan.orphans
+                .iter()
+                .map(|(path, size)| vec![human_size(*size), path.display().to_string()])
+                .collect(),
+        ),
+        remove && crate::commands::prompt::will_ask(yes),
+    )?;
+    crate::output::note!(
         "{} of {} file(s) under {} have no download or annotation record \
          ({databases} account database(s) checked)",
         scan.orphans.len(),
@@ -128,14 +133,14 @@ pub(super) async fn orphans(ctx: &Ctx, args: &clap::ArgMatches) -> Result<()> {
     );
 
     if !remove {
-        eprintln!("re-run with --remove to delete them");
+        crate::output::note!("re-run with --remove to delete them");
         return Ok(());
     }
     if !confirm(
         yes,
         &format!("Delete {} orphaned file(s)?", scan.orphans.len()),
     )? {
-        eprintln!("aborted; nothing deleted");
+        crate::output::note!("aborted; nothing deleted");
         return Ok(());
     }
     let deleted = scan
@@ -143,7 +148,7 @@ pub(super) async fn orphans(ctx: &Ctx, args: &clap::ArgMatches) -> Result<()> {
         .iter()
         .filter(|(path, _)| remove_if_present(path))
         .count();
-    eprintln!("deleted {deleted} orphaned file(s)");
+    crate::output::note!("deleted {deleted} orphaned file(s)");
     Ok(())
 }
 

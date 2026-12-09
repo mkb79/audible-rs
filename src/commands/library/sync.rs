@@ -129,7 +129,9 @@ pub(crate) async fn sync(
         _ => "mixed",
     };
     if print_summary {
-        ctx.print(&crate::output::Output::KeyValue(vec![
+        // Pending: with a failed marketplace the run still fails after it, and
+        // `-o json` then carries the summary next to the error.
+        ctx.print_pending(&crate::output::Output::KeyValue(vec![
             ("marketplaces".into(), marketplaces.join(",")),
             ("mode".into(), mode.into()),
             ("pages".into(), pages.to_string()),

@@ -1076,8 +1076,8 @@ fn key_problem_label(problem: CencPairProblem) -> &'static str {
 
 /// Renders download records as a table (the path column header varies:
 /// `path` vs `missing path`).
-fn download_table(ctx: &Ctx, entries: &[DownloadEntry], path_header: &str) {
-    ctx.print(&Output::table(
+fn download_table(entries: &[DownloadEntry], path_header: &str) -> Output {
+    Output::table(
         vec![
             "asin",
             "mp",
@@ -1105,7 +1105,7 @@ fn download_table(ctx: &Ctx, entries: &[DownloadEntry], path_header: &str) {
                 ]
             })
             .collect(),
-    ));
+    )
 }
 
 /// The marketplace set to narrow `db downloads` matching to, but only
@@ -1155,7 +1155,7 @@ pub(crate) fn remove_if_present(path: &std::path::Path) -> bool {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
-            eprintln!("warning: could not delete {}: {error}", path.display());
+            crate::output::note!("warning: could not delete {}: {error}", path.display());
             false
         }
     }
@@ -1258,7 +1258,7 @@ async fn downloads_list(
         eprintln!("no tracked downloads");
         return Ok(());
     }
-    download_table(ctx, &entries, "path");
+    ctx.print(&download_table(&entries, "path"));
     Ok(())
 }
 
@@ -1353,7 +1353,12 @@ async fn downloads_remove(
         // matching nothing is an error scripts can see.
         bail!("no tracked downloads match the given filters — nothing removed");
     }
-    download_table(ctx, &matched, "path");
+    // A preview: the confirmation or the removal may still fail, and
+    // `-o json` then carries the matched records next to the error.
+    ctx.print_preview(
+        &download_table(&matched, "path"),
+        crate::commands::prompt::will_ask(yes),
+    )?;
 
     let prompt = if with_files {
         format!(
@@ -1364,7 +1369,7 @@ async fn downloads_remove(
         format!("Remove {} download records?", matched.len())
     };
     if !confirm(yes, &prompt)? {
-        eprintln!("aborted; nothing removed");
+        crate::output::note!("aborted; nothing removed");
         return Ok(());
     }
 
@@ -1386,10 +1391,10 @@ async fn downloads_remove(
         })
         .collect();
     let removed = db.delete_downloads(keys).await?;
-    eprintln!("removed {removed} download records");
+    crate::output::note!("removed {removed} download records");
 
     if with_files {
-        eprintln!("deleted {} file(s)", delete_files(&paths));
+        crate::output::note!("deleted {} file(s)", delete_files(&paths));
     }
     Ok(())
 }
@@ -1621,7 +1626,11 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
         }
         return Ok(());
     }
-    download_table(ctx, &missing, "missing path");
+    // A preview, as for `remove`: the run may still fail after it.
+    ctx.print_preview(
+        &download_table(&missing, "missing path"),
+        crate::commands::prompt::will_ask(yes),
+    )?;
 
     if !confirm(
         yes,
@@ -1630,7 +1639,7 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
             missing.len()
         ),
     )? {
-        eprintln!("aborted; nothing removed");
+        crate::output::note!("aborted; nothing removed");
         return Ok(());
     }
 
@@ -1648,7 +1657,7 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
         })
         .collect();
     let removed = db.delete_downloads(keys).await?;
-    eprintln!("pruned {removed} download records");
+    crate::output::note!("pruned {removed} download records");
     Ok(())
 }
 

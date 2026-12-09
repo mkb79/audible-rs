@@ -184,13 +184,11 @@ pub(super) async fn run(ctx: &Ctx, matches: &clap::ArgMatches) -> Result<()> {
             }
         }
     }
-    if !rows.is_empty() {
-        ctx.print(&Output::table(vec!["asin", "format", "package"], rows));
-    }
-    if failed > 0 {
-        bail!("{failed} of {} item(s) failed", asins.len());
-    }
-    Ok(())
+    // The written packages and the failure go out together, so `-o json`
+    // carries both in one envelope (AUD-355).
+    let output = (!rows.is_empty()).then(|| Output::table(vec!["asin", "format", "package"], rows));
+    let failure = (failed > 0).then(|| anyhow!("{failed} of {} item(s) failed", asins.len()));
+    ctx.print_outcome(output.as_ref(), failure)
 }
 
 /// What every item of a run shares.
