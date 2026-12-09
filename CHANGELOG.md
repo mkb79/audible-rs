@@ -9,6 +9,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 This file is generated from the commit history by [git-cliff](https://git-cliff.org)
 — do not edit it by hand (see `cliff.toml`).
 
+## [0.1.0-alpha.13](https://github.com/mkb79/audible-rs/compare/v0.1.0-alpha.12..v0.1.0-alpha.13) - 2026-12-09
+
+### Added
+
+- *account*: Add `account fairplay remove` to clear the FairPlay helper ([#175](https://github.com/mkb79/audible-rs/pull/175)) ([91b07c1](https://github.com/mkb79/audible-rs/commit/91b07c137c012f02175803614de4d2e23086c375))
+- *download*: Widevine download path via an external licensing helper ([#173](https://github.com/mkb79/audible-rs/pull/173)) ([4e2adfe](https://github.com/mkb79/audible-rs/commit/4e2adfe28480b25f4a73f2ed8622525f207a9da4))
+- *download*: Forward the title ASIN to the FairPlay helper for cache labelling ([#172](https://github.com/mkb79/audible-rs/pull/172)) ([6089789](https://github.com/mkb79/audible-rs/commit/60897892abee8a10cfd71383181b9c429699d786))
+- **BREAKING:** *download*: FairPlay helper v1 session protocol over a common JSON-Lines transport ([630cde1](https://github.com/mkb79/audible-rs/commit/630cde16e51877b5da45f92d1945f79b15e9f612))
+
+### Fixed
+
+- *download*: Make --license-only request the license the download would get ([#176](https://github.com/mkb79/audible-rs/pull/176)) ([fc8ca5f](https://github.com/mkb79/audible-rs/commit/fc8ca5fe2ef8613e07ad8a5b362ce573db42116c))
+- *helper*: Contain crate secrets in DRM helpers and terminate them cleanly ([#174](https://github.com/mkb79/audible-rs/pull/174)) ([5b4d085](https://github.com/mkb79/audible-rs/commit/5b4d085bf10f66003136d3b63e7fc83fd2e5d448))
+
 ## [0.1.0-alpha.12](https://github.com/mkb79/audible-rs/compare/v0.1.0-alpha.11..v0.1.0-alpha.12) - 2026-12-04
 
 ### Added
