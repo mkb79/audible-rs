@@ -619,9 +619,12 @@ async fn db_restore(ctx: &Ctx, source: &str, yes: bool) -> Result<()> {
         .try_write()
         .map_err(|error| database_busy(&dest, &error))?;
 
-    install_snapshot(src, &dest)
+    let leftovers = install_snapshot(src, &dest)
         .await
         .with_context(|| format!("could not restore {} from {source}", dest.display()))?;
+    for message in leftovers {
+        ctx.warn("delete_failed", message);
+    }
 
     eprintln!("restored database from {source}");
     Ok(())
@@ -667,7 +670,11 @@ async fn db_restore(ctx: &Ctx, source: &str, yes: bool) -> Result<()> {
 /// *restored* database a moment later, so this does not guess — the
 /// cure is to exclude those openers in the first place, which is the
 /// lock gap named in [`lock_for_destructive_op`].
-async fn install_snapshot(src: &Path, dest: &Path) -> Result<()> {
+///
+/// Returns the old `-wal`/`-shm` files that could not be deleted
+/// afterwards, as messages: the restore itself succeeded, and the caller
+/// raises them as `delete_failed` warnings.
+async fn install_snapshot(src: &Path, dest: &Path) -> Result<Vec<String>> {
     let source = tokio::fs::File::open(src)
         .await
         .with_context(|| format!("could not open {}", src.display()))?;
@@ -762,16 +769,19 @@ async fn install_snapshot(src: &Path, dest: &Path) -> Result<()> {
             .with_context(|| format!("could not set the mode of {}", dest.display()))?;
     }
 
+    let mut leftovers = Vec::new();
     for (_, moved) in &quarantined {
-        if let Err(error) = tokio::fs::remove_file(moved).await {
-            eprintln!(
+        if let Err(error) = tokio::fs::remove_file(moved).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            leftovers.push(format!(
                 "warning: could not delete the old {}: {error}",
                 moved.display()
-            );
+            ));
         }
     }
     crate::fsutil::sync_parent_dir(dest);
-    Ok(())
+    Ok(leftovers)
 }
 
 /// Fills the already-created staged file from the snapshot and syncs it,
@@ -1131,16 +1141,16 @@ fn show_format(content_format: &str) -> String {
 /// Deletes the given files plus each one's key sidecar (`.voucher`/`.wvkey`
 /// for an aaxc/cenc — AUD-99), tolerating already-missing ones. Returns the
 /// number actually deleted; failures are warnings, not errors.
-fn delete_files(paths: &[String]) -> usize {
+fn delete_files(ctx: &Ctx, paths: &[String]) -> usize {
     let mut deleted = 0;
     for path in paths {
-        if remove_if_present(std::path::Path::new(path)) {
+        if remove_if_present(ctx, std::path::Path::new(path)) {
             deleted += 1;
         }
         // The DRM key sidecar is a derived file (no DB row); drop it with the
         // audio so no 0600 key material orphans.
         if let Some(sidecar) = crate::naming::sidecar_path(std::path::Path::new(path))
-            && remove_if_present(&sidecar)
+            && remove_if_present(ctx, &sidecar)
         {
             deleted += 1;
         }
@@ -1149,13 +1159,17 @@ fn delete_files(paths: &[String]) -> usize {
 }
 
 /// Removes a file, treating "already gone" as success-with-no-op. Returns
-/// whether a file was actually deleted; other errors warn.
-pub(crate) fn remove_if_present(path: &std::path::Path) -> bool {
+/// whether a file was actually deleted. Any other failure is the warning
+/// `delete_failed`, so `-o json` names the file that stayed (AUD-358).
+pub(crate) fn remove_if_present(ctx: &Ctx, path: &std::path::Path) -> bool {
     match std::fs::remove_file(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
-            crate::output::note!("warning: could not delete {}: {error}", path.display());
+            ctx.warn(
+                "delete_failed",
+                format!("warning: could not delete {}: {error}", path.display()),
+            );
             false
         }
     }
@@ -1394,7 +1408,7 @@ async fn downloads_remove(
     crate::output::note!("removed {removed} download records");
 
     if with_files {
-        crate::output::note!("deleted {} file(s)", delete_files(&paths));
+        crate::output::note!("deleted {} file(s)", delete_files(ctx, &paths));
     }
     Ok(())
 }
@@ -1664,6 +1678,28 @@ async fn downloads_prune(ctx: &Ctx, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that could not be deleted is the warning `delete_failed`, so
+    /// `-o json` names it (AUD-358); one already gone is no warning. A
+    /// directory stands in for an undeletable file on every platform.
+    #[test]
+    fn a_file_that_could_not_be_deleted_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+
+        let stuck = dir.path().join("stuck.aaxc");
+        std::fs::create_dir(&stuck).unwrap();
+        assert!(!remove_if_present(&ctx, &stuck));
+        assert_eq!(ctx.warning_codes(), ["delete_failed"]);
+        assert!(!remove_if_present(&ctx, &dir.path().join("gone.aaxc")));
+        let deleted = dir.path().join("deleted.aaxc");
+        std::fs::write(&deleted, b"x").unwrap();
+        assert!(remove_if_present(&ctx, &deleted));
+
+        assert_eq!(ctx.warning_codes(), ["delete_failed"]);
+        assert!(stuck.exists());
+    }
 
     /// A `.voucher` body of the shape the decrypt tools accept.
     fn voucher() -> String {

@@ -167,7 +167,7 @@ pub(super) async fn run(ctx: &Ctx, matches: &clap::ArgMatches) -> Result<()> {
                     && old.package.extension().is_some_and(|ext| ext == "movpkg")
                     && let Err(error) = super::store::remove_package(&old.package)
                 {
-                    eprintln!("warning: {error:#}");
+                    ctx.warn("delete_failed", format!("warning: {error:#}"));
                 }
                 rows.push(vec![
                     asin.clone(),

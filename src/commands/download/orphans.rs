@@ -146,7 +146,7 @@ pub(super) async fn orphans(ctx: &Ctx, args: &clap::ArgMatches) -> Result<()> {
     let deleted = scan
         .orphans
         .iter()
-        .filter(|(path, _)| remove_if_present(path))
+        .filter(|(path, _)| remove_if_present(ctx, path))
         .count();
     crate::output::note!("deleted {deleted} orphaned file(s)");
     Ok(())
