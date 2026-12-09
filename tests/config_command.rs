@@ -88,3 +88,37 @@ async fn get_unset_key_fails() {
         .to_string();
     assert!(error.contains("not set"));
 }
+
+/// Under `-o json` stdout carries only the envelope: whatever the editor
+/// prints goes to stderr (AUD-358). `echo` stands in for an editor that
+/// writes to stdout; it leaves the config as it was.
+#[cfg(unix)]
+#[test]
+fn json_edit_keeps_the_editor_off_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(config_dir.join("config.toml"), "version = 1\n").unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_audible"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("AUDIBLE_CONFIG_DIR", &config_dir)
+        .env("VISUAL", "echo")
+        .args(["-o", "json", "config", "edit"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("stdout is not one envelope ({error}): {stdout:?}"));
+    assert_eq!(
+        envelope,
+        serde_json::json!({"error": null, "result": null, "warnings": []})
+    );
+    assert!(stderr.contains("audible-config-edit.toml"), "{stderr}");
+}

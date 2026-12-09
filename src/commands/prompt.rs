@@ -2,7 +2,9 @@
 //! choice menus, y/N confirmation and secret input. Kept UI-only — no
 //! command logic — so every command prompts consistently.
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
+
+use crate::output::OutputFormat;
 
 /// Prompts on stderr with a prefilled default (empty input keeps it).
 pub(crate) fn prompt_with_default(label: &str, default: &str) -> Result<String> {
@@ -55,6 +57,76 @@ pub(crate) fn prompt_choice(label: &str, choices: &[&str], default: &str) -> Res
         // attempt the same way the caller separates one question from the next.
         eprintln!();
     }
+}
+
+/// Where a launched editor writes its stdout. Under `-o json` stdout carries
+/// only the envelope (AUD-358), so the editor gets our stderr instead —
+/// normally the same terminal, where a terminal editor still draws. The
+/// human formats keep the inherited stdout.
+pub(crate) fn editor_stdout(format: OutputFormat) -> std::process::Stdio {
+    if format == OutputFormat::Json {
+        std::io::stderr().into()
+    } else {
+        std::process::Stdio::inherit()
+    }
+}
+
+/// Edits `initial` in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad.exe`
+/// on Windows), and returns the text, or `None` when the editor left the
+/// file as it was. It replaces `dialoguer::Editor` — the same choice of
+/// editor, the same splitting of its command line, a `.txt` temp file,
+/// trailing newlines trimmed — so that the editor's stdout can be routed
+/// ([`editor_stdout`]). Where dialoguer panicked (an editor variable that is
+/// empty or not UTF-8) or reported a bare I/O error (an editor that does
+/// not start), this fails with a message that names the editor.
+pub(crate) fn edit_text(initial: &str, format: OutputFormat) -> Result<Option<String>> {
+    let editor = std::env::var_os("VISUAL")
+        .or_else(|| std::env::var_os("EDITOR"))
+        .unwrap_or_else(|| if cfg!(windows) { "notepad.exe" } else { "vi" }.into());
+    // Never run an altered command: a lossy conversion could change it.
+    let Some(editor) = editor.to_str() else {
+        bail!("the editor in $VISUAL/$EDITOR is not valid UTF-8: {editor:?}");
+    };
+    edit_text_with(editor, initial, format)
+}
+
+/// [`edit_text`] with an explicit editor command line (tests).
+fn edit_text_with(editor: &str, initial: &str, format: OutputFormat) -> Result<Option<String>> {
+    use std::io::Write as _;
+
+    let mut file = tempfile::Builder::new()
+        .prefix("edit-")
+        .suffix(".txt")
+        .rand_bytes(12)
+        .tempfile()?;
+    file.write_all(initial.as_bytes())?;
+    file.flush()?;
+    let written = std::fs::metadata(file.path())?.modified()?;
+
+    let (program, args) = match shell_words::split(editor) {
+        Ok(mut parts) if !parts.is_empty() => {
+            let program = parts.remove(0);
+            (program, parts)
+        }
+        _ => (editor.to_owned(), Vec::new()),
+    };
+    let status = std::process::Command::new(&program)
+        .args(&args)
+        .arg(file.path())
+        .stdout(editor_stdout(format))
+        .status()
+        .with_context(|| format!("could not launch editor {program:?}"))?;
+
+    let mut text = std::fs::read_to_string(file.path())?;
+    // Not saved: the file kept its time and its content. (The content check
+    // also catches a scripted editor that writes within the clock's tick.)
+    let modified = std::fs::metadata(file.path())?.modified()?;
+    if status.success() && written >= modified && text == initial {
+        return Ok(None);
+    }
+    let kept = text.trim_end_matches(['\n', '\r']).len();
+    text.truncate(kept);
+    Ok(Some(text))
 }
 
 /// Whether [`confirm`] will put its question to a person: no `--yes`, and
@@ -159,4 +231,66 @@ pub(crate) fn pick_many(
         );
     }
     Ok(selection)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A saved edit comes back with its trailing newline trimmed; the editor
+    /// command line is split like a shell's, as `dialoguer::Editor` did.
+    /// The editor puts the file's time back, so only the changed content
+    /// tells the edit apart — as when it writes within the clock's tick.
+    #[test]
+    fn a_saved_edit_returns_the_text() {
+        let editor = r#"sh -c 'touch -r "$0" "$0.time" && printf "edited\n" > "$0" && touch -r "$0.time" "$0" && rm "$0.time"'"#;
+        let edited = edit_text_with(editor, "", OutputFormat::Table).unwrap();
+        assert_eq!(edited.as_deref(), Some("edited"));
+    }
+
+    /// Under `-o json` what the editor prints goes to stderr, never to
+    /// stdout (AUD-358). Stdout is the process's, so the test runs itself
+    /// again as a child and reads both streams.
+    #[test]
+    fn json_keeps_the_editor_off_stdout() {
+        const CHILD: &str = "AUDIBLE_TEST_EDIT_TEXT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            edit_text_with("echo editor-marker", "", OutputFormat::Json).unwrap();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::prompt::tests::json_keeps_the_editor_off_stdout",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran the test: {stdout}"
+        );
+        assert!(!stdout.contains("editor-marker"), "{stdout}");
+        assert!(stderr.contains("editor-marker"), "{stderr}");
+    }
+
+    /// An editor that leaves the file as it was is no edit.
+    #[test]
+    fn an_untouched_file_is_no_edit() {
+        let edited = edit_text_with("true", "start", OutputFormat::Json).unwrap();
+        assert_eq!(edited, None);
+    }
+
+    #[test]
+    fn an_editor_that_cannot_start_is_an_error() {
+        let error = edit_text_with("/nonexistent/editor", "", OutputFormat::Table).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not launch editor"),
+            "{error:#}"
+        );
+    }
 }
