@@ -18,22 +18,38 @@
 //! * `result` holds what used to be the top-level payload (an array for
 //!   tables, an object for key-value views, a server response verbatim
 //!   for `api`); `null` on error — except where a command documents a
-//!   failure payload: `api` keeps the server's error body in `result`, and
+//!   failure payload: `api` keeps the server's error body in `result`;
 //!   `download --license-only` keeps the answers it got (a denial, or the
-//!   titles of a batch in which others failed). Both print it with the
-//!   error through `Ctx`, in the one envelope.
+//!   titles of a batch in which others failed); a `download` or
+//!   `fairplay download` batch that runs to its end with some failed items
+//!   keeps the artifacts of the items that completed (a batch cut short by
+//!   an interrupt or an internal error reports only the error);
+//!   `library sync` keeps its summary when a marketplace failed; and the
+//!   commands that preview what they will remove (`download orphans`,
+//!   `db downloads remove|prune`) keep the preview when the confirmation
+//!   or the removal fails. Before such a confirmation, `-o json` also
+//!   shows the preview as a table on stderr.
 //! * `warnings` is always present and empty when clean. Entries carry a
 //!   **stable `code`** (the machine contract — consumers match on it,
 //!   never on the message prose) and a human `message`. Raised via
 //!   `Ctx::warn`, which also mirrors the message to stderr.
 //! * `error` is `null` on success; on failure the dispatch boundary emits
-//!   the envelope with `error.message` set and `result: null` — but only
-//!   when the run has printed no envelope yet. A command that prints a
-//!   payload and then fails must print it through `Ctx::print_with_error`,
-//!   or its one envelope reads `error: null` (the `download` batch table
-//!   still does, AUD-355). Exit codes are unchanged (warnings → 0,
-//!   error → 1). A run that succeeds without printing a payload
-//!   (mutations) still emits the envelope with `result: null`, so
+//!   the envelope with `error.message` set — but only when the run has
+//!   printed no envelope yet. Its `result` is the payload the run held
+//!   (below), or `null`; so is a success envelope's. A command that
+//!   prints a payload it may still fail after prints it with
+//!   `Ctx::print_pending`
+//!   (or `Ctx::print_outcome`): the human formats show it at once, and
+//!   `-o json` holds it for the boundary, which emits it in the one
+//!   envelope with the outcome — never `error: null` on a failed run.
+//!   Arguments that clap rejects end the process before dispatch, with
+//!   clap's usage message, exit code 2 and no envelope (`--help` and
+//!   `--version` leave there too, with status 0). A signal that a command
+//!   does not handle, such as Ctrl-C at a confirmation prompt, ends the
+//!   process where it stands, without an envelope (on Unix typically with
+//!   status 130). Exit codes are otherwise unchanged (warnings → 0,
+//!   error → 1). A run that succeeds without a payload (mutations)
+//!   still emits the envelope with `result: null`, so
 //!   **every** command answers `-o json`.
 //!
 //! The envelope exists **only here** — no command builds one by hand.
@@ -49,6 +65,18 @@ use std::str::FromStr;
 
 use comfy_table::Table as ComfyTable;
 use comfy_table::presets;
+
+/// Writes a line to stderr like `eprintln!`, but best effort: a stderr that
+/// is gone (a full disk, a closed pipe) does not panic. For the lines a
+/// command writes after it held its payload with `Ctx::print_pending`, so
+/// the payload still reaches the dispatch boundary and its envelope.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+pub(crate) use note;
 
 /// A warning-class note for the `-o json` envelope: something was
 /// degraded or silently narrowed (a skipped title class, stale data …).
@@ -152,7 +180,11 @@ pub(crate) fn result_value(output: &Output) -> serde_json::Value {
 }
 
 /// Serializes the envelope — the one place its shape exists (AUD-279).
-fn envelope(error: Option<&str>, warnings: &[Warning], result: serde_json::Value) -> String {
+pub(crate) fn envelope(
+    error: Option<&str>,
+    warnings: &[Warning],
+    result: serde_json::Value,
+) -> String {
     let warnings: Vec<serde_json::Value> = warnings
         .iter()
         .map(|warning| serde_json::json!({"code": warning.code, "message": warning.message}))
@@ -227,13 +259,11 @@ pub fn print(output: &Output, format: OutputFormat, warnings: &[Warning]) {
     println!("{rendered}");
 }
 
-/// Emits an envelope directly (outside the payload renderer) — the one
-/// home of the `-o json` shape for the boundary cases: the failure
-/// envelope (`error` set), the empty success envelope of a command
-/// without a payload (`result: null`), and `api`'s documented
-/// failure-with-body (`error` set, `result` = the server's error body).
-/// Callers gate on the format and the printed-flag; exit codes stay
-/// untouched.
+/// Emits an envelope directly (outside the payload renderer), for a run
+/// that fails before its `Ctx` exists (config load/validation). Once there
+/// is a `Ctx`, it emits the run's envelope itself (`Ctx::print`, the
+/// dispatch boundary, `api`'s failure-with-body). The caller gates on the
+/// format; exit codes stay untouched.
 pub fn print_envelope(error: Option<&str>, warnings: &[Warning], result: serde_json::Value) {
     println!("{}", envelope(error, warnings, result));
 }
@@ -260,8 +290,8 @@ mod tests {
         assert!(rendered.contains("alice-de"));
     }
 
-    /// The `-o json` envelope (AUD-279): constant `error`/`warnings`/`data`
-    /// keys; the table payload sits under `data`, keyed by column names.
+    /// The `-o json` envelope (AUD-279): constant `error`/`warnings`/`result`
+    /// keys; the table payload sits under `result`, keyed by column names.
     #[test]
     fn json_format_wraps_the_payload_in_the_envelope() {
         let rendered = render(&sample_table(), OutputFormat::Json, &[]);
@@ -307,8 +337,9 @@ mod tests {
         assert!(value["error"].is_null());
     }
 
-    /// The failure envelope: `error.message` set, `result: null`, recorded
-    /// warnings preserved — same constant keys as success.
+    /// The failure envelope of a run without a payload: `error.message` set,
+    /// `result: null`, recorded warnings preserved — same constant keys as
+    /// success.
     #[test]
     fn error_envelope_sets_error_and_nulls_data() {
         let warnings = [Warning {
@@ -332,7 +363,7 @@ mod tests {
 
     /// An empty table renders nothing for the human formats — a lone header
     /// says nothing (AUD-205) — but `json` must keep emitting the envelope
-    /// with `data: []`, which consumers depend on.
+    /// with `result: []`, which consumers depend on.
     #[test]
     fn empty_table_is_silent_except_in_json() {
         let empty = Output::table(vec!["name", "marketplace"], Vec::new());

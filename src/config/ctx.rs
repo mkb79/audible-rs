@@ -69,6 +69,16 @@ pub struct Ctx {
     /// error path emits its envelope only when nothing was printed yet
     /// (at most one envelope per run).
     printed: std::sync::atomic::AtomicBool,
+    /// Under `-o json`, a payload printed before the run's outcome was known
+    /// ([`Ctx::print_pending`]); the dispatch boundary puts it into the
+    /// run's one envelope, next to the error if the run failed.
+    pending: std::sync::Mutex<Option<serde_json::Value>>,
+    /// The envelopes this context emitted, so tests can read them back.
+    #[cfg(test)]
+    emitted: std::sync::Mutex<Vec<String>>,
+    /// The previews [`Ctx::print_preview`] showed on stderr, for tests.
+    #[cfg(test)]
+    previewed: std::sync::Mutex<Vec<String>>,
 }
 
 impl Ctx {
@@ -100,6 +110,11 @@ impl Ctx {
             db: OnceCell::new(),
             warnings: std::sync::Mutex::new(Vec::new()),
             printed: std::sync::atomic::AtomicBool::new(false),
+            pending: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            emitted: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            previewed: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -120,6 +135,12 @@ impl Ctx {
     pub fn print(&self, output: &Output) {
         self.printed
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // This payload owns the run's envelope; a held one is superseded.
+        self.pending.lock().expect("pending mutex").take();
+        if self.output == OutputFormat::Json {
+            self.emit_envelope(None, output::result_value(output));
+            return;
+        }
         let warnings = std::mem::take(&mut *self.warnings.lock().expect("warnings mutex"));
         output::print(output, self.output, &warnings);
     }
@@ -140,11 +161,12 @@ impl Ctx {
             .push(output::Warning { code, message });
     }
 
-    /// Emits the failure envelope (`error` set, `result: null`) for a run
-    /// that dies before printing its payload — called once from the
-    /// dispatch boundary. A no-op outside `-o json` or when stdout
-    /// already carries this run's envelope (at most one per run; the
-    /// error still reaches stderr and the exit code either way).
+    /// Emits the failure envelope (`error` set; `result` is the payload held
+    /// by [`Ctx::print_pending`], or `null`) for a run that fails before
+    /// printing its payload — called once from the dispatch boundary. A
+    /// no-op outside `-o json` or when stdout already carries this run's
+    /// envelope (at most one per run; the error still reaches stderr and
+    /// the exit code either way).
     pub fn emit_error_envelope(&self, message: &str) {
         if self.output != OutputFormat::Json {
             return;
@@ -155,12 +177,13 @@ impl Ctx {
         {
             return;
         }
-        let warnings = std::mem::take(&mut *self.warnings.lock().expect("warnings mutex"));
-        output::print_envelope(Some(message), &warnings, serde_json::Value::Null);
+        let result = self.take_pending();
+        self.emit_envelope(Some(message), result);
     }
 
-    /// Emits the empty success envelope (`result: null`) for a run that
-    /// finished without printing a payload (mutations) — called once from
+    /// Emits the success envelope for a run that finished without printing
+    /// its payload — `result` is the held payload ([`Ctx::print_pending`]),
+    /// or `null` for a mutation that has none — called once from
     /// the dispatch boundary, so **every** command answers `-o json` with
     /// exactly one envelope. A no-op outside `-o json`, after a payload,
     /// or after [`Ctx::mark_raw_stdout`].
@@ -174,8 +197,26 @@ impl Ctx {
         {
             return;
         }
+        let result = self.take_pending();
+        self.emit_envelope(None, result);
+    }
+
+    /// The payload held by [`Ctx::print_pending`], or `null`.
+    fn take_pending(&self) -> serde_json::Value {
+        self.pending
+            .lock()
+            .expect("pending mutex")
+            .take()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Writes the run's one envelope, with the warnings recorded so far.
+    fn emit_envelope(&self, error: Option<&str>, result: serde_json::Value) {
         let warnings = std::mem::take(&mut *self.warnings.lock().expect("warnings mutex"));
-        output::print_envelope(None, &warnings, serde_json::Value::Null);
+        let rendered = output::envelope(error, &warnings, result);
+        println!("{rendered}");
+        #[cfg(test)]
+        self.emitted.lock().expect("emitted mutex").push(rendered);
     }
 
     /// Declares that this run's stdout is a raw artifact outside the
@@ -191,8 +232,7 @@ impl Ctx {
     /// a non-2xx whose body is the valuable part — the envelope carries
     /// `error` **and** the body under `result`. Each caller pairs it with
     /// a returned error, so the exit code stays honest; the printed-flag
-    /// keeps the dispatch boundary from emitting a second envelope. Also
-    /// the JSON half of [`Ctx::print_with_error`].
+    /// keeps the dispatch boundary from emitting a second envelope.
     pub fn print_json_error_with_result(&self, message: &str, result: serde_json::Value) {
         if self.output != OutputFormat::Json {
             return;
@@ -203,22 +243,62 @@ impl Ctx {
         {
             return;
         }
-        let warnings = std::mem::take(&mut *self.warnings.lock().expect("warnings mutex"));
-        output::print_envelope(Some(message), &warnings, result);
+        self.emit_envelope(Some(message), result);
     }
 
-    /// Prints a payload that comes with a failure: a batch in which some
-    /// items failed, or a probe whose answer is a denial. The human formats
-    /// print the payload as usual (the error reaches stderr at the dispatch
-    /// boundary); `-o json` puts `error` **and** the payload in the one
-    /// envelope, so a consumer sees both. Pair it with returning that error,
-    /// so the exit code stays honest.
-    pub fn print_with_error(&self, output: &Output, message: &str) {
+    /// Prints a payload the run may still fail after: a preview shown
+    /// before a confirmation, a summary followed by an aggregate error, the
+    /// results of a batch in which some items failed. The human formats
+    /// print it at once. Under `-o json` it is held, and the dispatch
+    /// boundary emits it in the run's one envelope, with `error` set if the
+    /// run fails — never as a payload envelope that reads `error: null`
+    /// while the run exits nonzero. A later [`Ctx::print`] replaces it.
+    /// Write the stderr lines that follow with `output::note!`: an
+    /// `eprintln!` that panics on a broken stderr would end the run before
+    /// the boundary and lose the held payload.
+    pub fn print_pending(&self, output: &Output) {
         if self.output == OutputFormat::Json {
-            self.print_json_error_with_result(message, output::result_value(output));
+            *self.pending.lock().expect("pending mutex") = Some(output::result_value(output));
         } else {
             self.print(output);
         }
+    }
+
+    /// A preview of what a confirmed run will change — the records or files
+    /// it is about to remove — handled like [`Ctx::print_pending`]. Under
+    /// `-o json` it is also shown as a table on stderr when a person will be
+    /// asked to confirm (`ask`, from `prompt::will_ask`), so they see what
+    /// they confirm before stdout carries it in the envelope. If that write
+    /// fails, the run fails before anyone is asked — nobody confirms a list
+    /// they could not see — and the envelope still carries the preview.
+    pub fn print_preview(&self, output: &Output, ask: bool) -> Result<()> {
+        self.print_pending(output);
+        if ask && self.output == OutputFormat::Json {
+            let table = output::render(output, OutputFormat::Table, &[]);
+            if !table.is_empty() {
+                use std::io::Write as _;
+                writeln!(std::io::stderr(), "{table}")
+                    .context("could not show the preview to confirm")?;
+                #[cfg(test)]
+                self.previewed.lock().expect("previewed mutex").push(table);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends a run whose payload and failure were decided together — a batch
+    /// in which some items failed, a probe whose answer is a denial: prints
+    /// the payload through [`Ctx::print_pending`] and returns the failure,
+    /// so the exit code stays honest and `-o json` carries both.
+    pub fn print_outcome(
+        &self,
+        output: Option<&Output>,
+        failure: Option<anyhow::Error>,
+    ) -> Result<()> {
+        if let Some(output) = output {
+            self.print_pending(output);
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// The loaded (validated) config.
@@ -672,7 +752,7 @@ mod envelope_tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    fn ctx(format: OutputFormat) -> (tempfile::TempDir, Ctx) {
+    fn new_ctx(format: OutputFormat) -> (tempfile::TempDir, Ctx) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
         let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default())
@@ -681,25 +761,138 @@ mod envelope_tests {
         (dir, ctx)
     }
 
-    /// A payload printed with its error owns the run's one envelope: it
-    /// takes the warnings along and sets the printed flag, so the dispatch
-    /// boundary's failure envelope that follows is a no-op, and the error is
-    /// not lost to an `error: null` payload envelope either.
+    /// The envelopes the context emitted, parsed.
+    fn emitted(ctx: &Ctx) -> Vec<serde_json::Value> {
+        ctx.emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|text| serde_json::from_str(text).unwrap())
+            .collect()
+    }
+
+    fn table() -> Output {
+        Output::table(vec!["asin"], vec![vec!["B0".to_owned()]])
+    }
+
+    /// Under `-o json` a pending payload waits for the run's outcome: a
+    /// failure puts it next to the error in the one envelope, with the
+    /// warnings raised meanwhile, and nothing follows it.
     #[test]
-    fn a_payload_printed_with_its_error_owns_the_envelope() {
-        for format in [OutputFormat::Json, OutputFormat::Table] {
-            let (_dir, ctx) = ctx(format);
-            ctx.warn("spatial_downgraded", "B0: requesting stereo instead");
-            ctx.print_with_error(
-                &Output::KeyValue(vec![("asin".into(), "B0".into())]),
-                "license denied: not covered",
-            );
-            assert!(ctx.printed.load(Ordering::Relaxed), "{format:?}");
-            assert!(
-                ctx.warnings.lock().unwrap().is_empty(),
-                "the warnings went into the envelope ({format:?})"
-            );
+    fn a_pending_payload_shares_the_failure_envelope() {
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        ctx.print_pending(&table());
+        assert!(!ctx.printed.load(Ordering::Relaxed), "held, not printed");
+        ctx.warn("spatial_downgraded", "B0: requesting stereo instead");
+        ctx.emit_error_envelope("1 of 2 item(s) failed");
+        ctx.emit_error_envelope("a second error");
+        ctx.emit_success_envelope();
+
+        let envelopes = emitted(&ctx);
+        assert_eq!(envelopes.len(), 1, "one envelope per run");
+        assert_eq!(envelopes[0]["error"]["message"], "1 of 2 item(s) failed");
+        assert_eq!(envelopes[0]["result"][0]["asin"], "B0");
+        assert_eq!(envelopes[0]["warnings"][0]["code"], "spatial_downgraded");
+    }
+
+    /// A run that succeeds emits its pending payload as the result, with no
+    /// error; a run with none still answers with `result: null`.
+    #[test]
+    fn a_pending_payload_is_the_success_result() {
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        ctx.print_pending(&table());
+        ctx.emit_success_envelope();
+        let envelopes = emitted(&ctx);
+        assert!(envelopes[0]["error"].is_null());
+        assert_eq!(envelopes[0]["result"][0]["asin"], "B0");
+
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        ctx.emit_error_envelope("failed");
+        assert!(emitted(&ctx)[0]["result"].is_null());
+    }
+
+    /// The human formats print a pending payload at once; the boundary then
+    /// emits nothing more. A later `print` replaces a held payload.
+    #[test]
+    fn a_pending_payload_prints_at_once_for_people() {
+        let (_dir, ctx) = new_ctx(OutputFormat::Table);
+        ctx.print_pending(&table());
+        assert!(ctx.printed.load(Ordering::Relaxed));
+        ctx.emit_error_envelope("failed");
+        assert!(emitted(&ctx).is_empty());
+
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        ctx.print_pending(&table());
+        ctx.print(&Output::KeyValue(vec![("done".into(), "yes".into())]));
+        ctx.emit_error_envelope("failed");
+        let envelopes = emitted(&ctx);
+        assert_eq!(
+            envelopes.len(),
+            1,
+            "the printed payload owns the one envelope"
+        );
+        assert!(envelopes[0]["error"].is_null());
+        assert_eq!(envelopes[0]["result"]["done"], "yes");
+    }
+
+    /// A preview is held like any pending payload and reaches the envelope
+    /// with the outcome. Under `-o json` it is shown on stderr only when a
+    /// person will be asked; the human formats show it on stdout instead.
+    #[test]
+    fn a_preview_is_held_for_the_outcome_and_shown_to_whoever_confirms() {
+        for ask in [true, false] {
+            let (_dir, ctx) = new_ctx(OutputFormat::Json);
+            ctx.print_preview(&table(), ask).unwrap();
+            assert!(!ctx.printed.load(Ordering::Relaxed));
+            let shown = ctx.previewed.lock().unwrap().clone();
+            if ask {
+                assert_eq!(shown.len(), 1);
+                assert!(shown[0].contains("B0"), "{shown:?}");
+            } else {
+                assert!(shown.is_empty(), "nobody is asked: {shown:?}");
+            }
+            ctx.emit_error_envelope("aborted");
+            let envelopes = emitted(&ctx);
+            assert_eq!(envelopes.len(), 1);
+            assert_eq!(envelopes[0]["error"]["message"], "aborted");
+            assert_eq!(envelopes[0]["result"][0]["asin"], "B0");
         }
+
+        let (_dir, ctx) = new_ctx(OutputFormat::Table);
+        ctx.print_preview(&table(), true).unwrap();
+        assert!(ctx.printed.load(Ordering::Relaxed), "on stdout");
+        assert!(ctx.previewed.lock().unwrap().is_empty(), "not twice");
+    }
+
+    /// A run's outcome hands its payload to the boundary and returns its
+    /// failure, so the one envelope carries both — or just the error, or
+    /// just the payload.
+    #[test]
+    fn an_outcome_reaches_the_envelope_with_its_failure() {
+        let failed = || Some(anyhow::anyhow!("1 of 2 item(s) failed"));
+        // What the dispatch boundary does with the run's result.
+        let settle = |ctx: &Ctx, result: Result<()>| match result {
+            Ok(()) => ctx.emit_success_envelope(),
+            Err(error) => ctx.emit_error_envelope(&format!("{error:#}")),
+        };
+
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        settle(&ctx, ctx.print_outcome(Some(&table()), failed()));
+        let envelope = &emitted(&ctx)[0];
+        assert_eq!(envelope["error"]["message"], "1 of 2 item(s) failed");
+        assert_eq!(envelope["result"][0]["asin"], "B0");
+
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        settle(&ctx, ctx.print_outcome(None, failed()));
+        let envelope = &emitted(&ctx)[0];
+        assert_eq!(envelope["error"]["message"], "1 of 2 item(s) failed");
+        assert!(envelope["result"].is_null());
+
+        let (_dir, ctx) = new_ctx(OutputFormat::Json);
+        settle(&ctx, ctx.print_outcome(Some(&table()), None));
+        let envelope = &emitted(&ctx)[0];
+        assert!(envelope["error"].is_null());
+        assert_eq!(envelope["result"][0]["asin"], "B0");
     }
 }
 

@@ -419,12 +419,7 @@ pub(super) async fn probe_licenses(
     options: &ProbeOptions<'_>,
 ) -> Result<()> {
     let (output, failure) = run_probes(ctx, client, asins, options).await?.report();
-    match (&output, &failure) {
-        (Some(output), Some(error)) => ctx.print_with_error(output, &format!("{error:#}")),
-        (Some(output), None) => ctx.print(output),
-        (None, _) => {}
-    }
-    failure.map_or(Ok(()), Err)
+    ctx.print_outcome(output.as_ref(), failure)
 }
 
 #[cfg(test)]

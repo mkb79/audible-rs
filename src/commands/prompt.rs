@@ -57,6 +57,12 @@ pub(crate) fn prompt_choice(label: &str, choices: &[&str], default: &str) -> Res
     }
 }
 
+/// Whether [`confirm`] will put its question to a person: no `--yes`, and
+/// stderr is a terminal.
+pub(crate) fn will_ask(yes: bool) -> bool {
+    !yes && console::Term::stderr().is_term()
+}
+
 /// Asks a `y/N` confirmation for a destructive action (prompt on stderr).
 /// `yes` — the command's `--yes` flag — skips the question. Fails on a
 /// non-interactive stderr so nothing destructive runs without consent.
@@ -64,10 +70,10 @@ pub(crate) fn confirm(yes: bool, question: &str) -> Result<bool> {
     if yes {
         return Ok(true);
     }
-    let term = console::Term::stderr();
-    if !term.is_term() {
+    if !will_ask(yes) {
         bail!("this needs confirmation; re-run with --yes in a non-interactive shell");
     }
+    let term = console::Term::stderr();
     term.write_str(&format!("{question} [y/N]: "))?;
     let answer = term.read_line()?;
     Ok(matches!(

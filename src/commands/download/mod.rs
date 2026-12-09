@@ -33,7 +33,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Arg, ArgAction};
 use futures::StreamExt as _;
 use indicatif::MultiProgress;
@@ -581,7 +581,7 @@ impl super::Command for DownloadCommand {
         // cancels the future, drops the stream, and ends each helper's process
         // group — rather than orphaning a hung one when the default signal
         // action kills the CLI without running destructors (AUD-347 B).
-        let (counters, mut rows) = crate::commands::interrupt::until_signal(async move {
+        let (counters, rows) = crate::commands::interrupt::until_signal(async move {
             let mut counters = counters;
             let mut rows: Vec<Vec<String>> = Vec::new();
             let mut stream = futures::stream::iter(asins)
@@ -625,18 +625,27 @@ impl super::Command for DownloadCommand {
             bar.finish_and_clear();
         }
 
-        // Deterministic table order regardless of completion order.
-        rows.sort();
-        if !rows.is_empty() {
-            ctx.print(&Output::table(vec!["asin", "artifact", "path"], rows));
-        } else if counters.failed == 0 {
+        let (output, failure) = batch_outcome(rows, counters.failed, total);
+        if output.is_none() && failure.is_none() {
             eprintln!("nothing downloaded");
         }
-        if counters.failed > 0 {
-            bail!("{} of {total} item(s) failed", counters.failed);
-        }
-        Ok(())
+        ctx.print_outcome(output.as_ref(), failure)
     }
+}
+
+/// What a finished `download` batch reports: the written artifacts as one
+/// table, in a fixed order whatever the completion order, and the failure
+/// when any item failed. Decided together, so `-o json` prints one envelope
+/// that carries the error and the artifacts that were written (AUD-355).
+fn batch_outcome(
+    mut rows: Vec<Vec<String>>,
+    failed: usize,
+    total: usize,
+) -> (Option<Output>, Option<anyhow::Error>) {
+    rows.sort();
+    let output = (!rows.is_empty()).then(|| Output::table(vec!["asin", "artifact", "path"], rows));
+    let failure = (failed > 0).then(|| anyhow!("{failed} of {total} item(s) failed"));
+    (output, failure)
 }
 
 mod artifacts;
@@ -1409,6 +1418,29 @@ mod tests {
 
         // The flag still overrides a bundle that says no.
         assert!(resolve_decrypt(true, true, false).unwrap());
+    }
+
+    /// A batch reports its written artifacts in a fixed order, and its
+    /// failure next to them when an item failed, so `-o json` can carry both
+    /// in one envelope (AUD-355).
+    #[test]
+    fn a_batch_reports_its_artifacts_and_its_failure_together() {
+        let row =
+            |asin: &str, kind: &str| vec![asin.to_owned(), kind.to_owned(), format!("/d/{asin}")];
+        let (output, failure) = batch_outcome(vec![row("B2", "audio"), row("B1", "cover")], 1, 3);
+        let Some(Output::Table { rows, .. }) = output else {
+            panic!("expected the artifact table");
+        };
+        assert_eq!(rows, vec![row("B1", "cover"), row("B2", "audio")]);
+        assert_eq!(failure.unwrap().to_string(), "1 of 3 item(s) failed");
+
+        let (output, failure) = batch_outcome(vec![row("B1", "audio")], 0, 1);
+        assert!(output.is_some() && failure.is_none());
+        let (output, failure) = batch_outcome(Vec::new(), 2, 2);
+        assert!(output.is_none());
+        assert_eq!(failure.unwrap().to_string(), "2 of 2 item(s) failed");
+        let (output, failure) = batch_outcome(Vec::new(), 0, 0);
+        assert!(output.is_none() && failure.is_none());
     }
 
     /// `--license-only` probes the audio license: with an audio-less `--kind`

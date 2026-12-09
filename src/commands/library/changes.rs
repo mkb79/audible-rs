@@ -181,6 +181,8 @@ fn compact_value(value: Option<&serde_json::Value>) -> String {
 /// Prints the added/changed/removed items of a sync to stderr (the structured
 /// summary stays on stdout, so `-o json` is unaffected). Marketplaces with no
 /// changes are skipped; the marketplace is named only in multi-marketplace runs.
+/// Best effort (`output::note!`): the summary is held for the envelope until
+/// after these lines.
 pub(super) fn print_changes(
     sections: &[(String, db::ApplyOutcome)],
     multi: bool,
@@ -196,9 +198,9 @@ pub(super) fn print_changes(
             continue;
         }
         if multi {
-            eprintln!("changes ({marketplace}):");
+            crate::output::note!("changes ({marketplace}):");
         } else {
-            eprintln!("changes:");
+            crate::output::note!("changes:");
         }
         let mut groups: Vec<(&str, &Vec<db::ChangedItem>)> =
             vec![("+ added", &changes.added), ("~ changed", &changes.changed)];
@@ -210,9 +212,9 @@ pub(super) fn print_changes(
             if items.is_empty() {
                 continue;
             }
-            eprintln!("  {label} ({})", items.len());
+            crate::output::note!("  {label} ({})", items.len());
             for item in items {
-                eprintln!("      {}  {}", item.asin, item.full_title);
+                crate::output::note!("      {}  {}", item.asin, item.full_title);
             }
         }
     }
