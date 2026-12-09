@@ -861,6 +861,18 @@ async fn resolve_source(
         )
         .await?
     };
+    // Where external titles are filed only matters to a run that writes
+    // files; `--license-only` writes none.
+    if !external.is_empty() && !matches.get_flag("license_only") {
+        eprintln!(
+            "{} title(s) are not in your library — filing them under {}/. \
+             They are named once, now: with no library entry to re-read, a later \
+             `filename_template` change cannot reach them, and `download reorganize` \
+             only carries them along when the download directory moves.",
+            external.len(),
+            crate::naming::EXTERNAL_DIR
+        );
+    }
 
     let titles: Vec<String> = crate::commands::strings(matches, "title");
     let resolved = crate::commands::items::resolve_asins(
@@ -1023,16 +1035,6 @@ async fn reconcile_external(
     }
     if refused > 0 {
         bail!("{refused} requested ASIN(s) cannot be downloaded");
-    }
-    if !external.is_empty() {
-        eprintln!(
-            "{} title(s) are not in your library — filing them under {}/. \
-             They are named once, now: with no library entry to re-read, a later \
-             `filename_template` change cannot reach them, and `download reorganize` \
-             only carries them along when the download directory moves.",
-            external.len(),
-            crate::naming::EXTERNAL_DIR
-        );
     }
     Ok(external)
 }
