@@ -167,7 +167,12 @@ impl super::Command for DownloadCommand {
                     .help_heading(H_BEHAVIOR)
                     .long("license-only")
                     .action(ArgAction::SetTrue)
-                    .help("Only request the license and print what was granted"),
+                    .help(
+                        "Only request the audio license a fresh download would get and print \
+                         the grant (honors --widevine, --fairplay, --codec, --spatial; a forced \
+                         path needs no key source); no key exchange, no downloaded files, no \
+                         license or download records",
+                    ),
             )
             .arg(
                 Arg::new("force")
@@ -333,6 +338,10 @@ impl super::Command for DownloadCommand {
         // Parsed up front: `--missing` resolves the item source from the
         // requested artifact kinds (items lacking any of them).
         let base_targets = parse_kinds(matches.get_one::<String>("kind").expect("default"))?;
+        check_license_only(
+            matches.get_flag("license_only"),
+            base_targets.contains(&Artifact::Audio),
+        )?;
 
         // Decrypt (AUD-27): the flag overrides the settings bundle. It applies
         // to the audio this run downloads and never widens `--kind` (AUD-212).
@@ -361,6 +370,30 @@ impl super::Command for DownloadCommand {
                 .settings_view()
                 .map(|v| v.decrypt_backend())
                 .unwrap_or_default(),
+        };
+
+        // The run's own arguments are validated before anything is sent, so
+        // a fresh download and its `--license-only` probe refuse the same
+        // invalid ones. What only later download steps need (creating the
+        // target dir, the decrypt tool, a key source) is checked there.
+        //
+        // `--no-db-write` (AUD-101): the quick-grab dir must not touch the
+        // managed file tree — checked before create_dir_all so a rejected
+        // run does not even leave an empty directory behind (clap's
+        // `requires` guarantees an explicit --dir).
+        let no_db_write = matches.get_flag("no_db_write");
+        if no_db_write && let Some(dir) = matches.get_one::<String>("dir") {
+            ensure_outside_download_dir(Path::new(dir), &download_dir(ctx)?)?;
+        }
+        let cover_sizes = if base_targets.contains(&Artifact::Cover) {
+            parse_cover_sizes(&resolve_cover_sizes(ctx, matches))?
+        } else {
+            Vec::new()
+        };
+        let chapter_types = if base_targets.contains(&Artifact::Chapter) {
+            parse_chapter_types(&resolve_chapter_types(ctx, matches))?
+        } else {
+            Vec::new()
         };
 
         let client = ctx.client().await?;
@@ -401,14 +434,42 @@ impl super::Command for DownloadCommand {
             return Ok(());
         }
 
-        // `--license-only` is a probe: always request a fresh license so
-        // the user sees the current grant, never a cached sidecar.
+        let spatial = matches.get_flag("spatial");
+
+        // `--license-only` is a probe: it sends the licenserequest a fresh
+        // download would send (no stored license, no recorded download) and
+        // stops at the grant. The Widevine key source is loaded as below,
+        // since it decides the streaming-only step and the spatial offer; it
+        // is never used for a key. A forced path needs none, but a configured
+        // one that does not load is a fault the probe names, as the download
+        // does (AUD-353).
         if matches.get_flag("license_only") {
-            for asin in &asins {
-                let license = request_license(client, &marketplace, asin, quality).await?;
-                print_license(ctx, client, &license)?;
+            let WidevineSource {
+                cdm,
+                bridge: wv_bridge,
+                fault,
+            } = load_widevine_source(ctx)?;
+            if force_widevine
+                && cdm.is_none()
+                && wv_bridge.is_none()
+                && let Some(fault) = fault
+            {
+                return Err(fault);
             }
-            return Ok(());
+            if force_fairplay && ctx.account()?.fairplay_helper.is_some() {
+                fairplay::load_bridge(ctx)?;
+            }
+            let options = probe::ProbeOptions {
+                marketplace: &marketplace,
+                quality,
+                widevine: force_widevine,
+                fairplay: force_fairplay,
+                xhe: codec_xhe,
+                spatial,
+                widevine_source: cdm.is_some() || wv_bridge.is_some(),
+                cdm_level: cdm.as_ref().map(|(_, level)| *level),
+            };
+            return probe::probe_licenses(ctx, client, &asins, &options).await;
         }
 
         let dir = match matches.get_one::<String>("dir") {
@@ -416,28 +477,8 @@ impl super::Command for DownloadCommand {
             None => download_dir(ctx)?,
         };
 
-        // `--no-db-write` (AUD-101): the quick-grab dir must not touch the
-        // managed file tree — checked before create_dir_all so a rejected
-        // run does not even leave an empty directory behind (clap's
-        // `requires` guarantees an explicit --dir).
-        let no_db_write = matches.get_flag("no_db_write");
-        if no_db_write {
-            ensure_outside_download_dir(&dir, &download_dir(ctx)?)?;
-        }
-
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("could not create {}", dir.display()))?;
-
-        let cover_sizes = if base_targets.contains(&Artifact::Cover) {
-            parse_cover_sizes(&resolve_cover_sizes(ctx, matches))?
-        } else {
-            Vec::new()
-        };
-        let chapter_types = if base_targets.contains(&Artifact::Chapter) {
-            parse_chapter_types(&resolve_chapter_types(ctx, matches))?
-        } else {
-            Vec::new()
-        };
 
         // Progress is shown only on an interactive stderr and not under
         // --quiet. The MultiProgress hosts the summary line plus a byte bar
@@ -455,29 +496,19 @@ impl super::Command for DownloadCommand {
 
         // Widevine/DASH path (AUD-56e): `--widevine` forces it; otherwise it is
         // an automatic fallback for streaming-only titles with no aaxc asset.
-        // The key source — a local CDM (.wvd) or an external licensing helper —
-        // is loaded once and shared; absent = only aaxc titles work. An account
-        // configures at most one; a hand-edited config with both is refused
-        // rather than silently picking one.
-        let spatial = matches.get_flag("spatial");
-        let cdm = widevine::load_cdm(ctx).ok();
-        let wv_bridge = widevine::load_helper_bridge(ctx).ok();
-        if cdm.is_some() && wv_bridge.is_some() {
-            bail!(
-                "this account has both a Widevine CDM (.wvd) and a Widevine helper configured \
-                 — remove one with `account widevine remove`"
-            );
-        }
+        // The key source is loaded once and shared; absent = only aaxc titles
+        // work.
+        let WidevineSource {
+            cdm,
+            bridge: wv_bridge,
+            fault,
+        } = load_widevine_source(ctx)?;
         if force_widevine && cdm.is_none() && wv_bridge.is_none() {
             // Surface the specific reason up front rather than per item: a
             // configured-but-unloadable source reports its own fault; otherwise
             // name both ways to configure one.
-            let account = ctx.account()?;
-            if account.widevine_cdm.is_some() {
-                widevine::load_cdm(ctx)?;
-            }
-            if account.widevine_helper.is_some() {
-                widevine::load_helper_bridge(ctx)?;
+            if let Some(fault) = fault {
+                return Err(fault);
             }
             bail!(
                 "`--widevine` needs a Widevine key source — configure a CDM with \
@@ -611,9 +642,73 @@ impl super::Command for DownloadCommand {
 mod artifacts;
 mod item;
 mod license;
+mod probe;
+mod route;
 
 use item::{Counters, DownloadPlan, download_one, summary_line};
-use license::print_license;
+
+/// The account's Widevine key source: the local CDM (with its security level)
+/// or the external licensing helper, at most one of them set, plus the load
+/// error of a configured one that did not load.
+struct WidevineSource {
+    cdm: Option<(crate::widevine::Cdm, u8)>,
+    bridge: Option<widevine::WidevineBridge>,
+    /// Why a configured source did not load (the CDM's error first). A run
+    /// that needs a source reports it instead of "none configured".
+    fault: Option<anyhow::Error>,
+}
+
+/// The account's Widevine key source, loaded once per run: a local CDM (`.wvd`,
+/// with its security level) or an external licensing helper. One that does not
+/// load counts as absent, its load error kept for a run that needs a source. An account
+/// configures at most one, and a hand-edited config with both is refused rather
+/// than silently picking one.
+fn load_widevine_source(ctx: &Ctx) -> Result<WidevineSource> {
+    let account = ctx.account().ok();
+    let configured_cdm = account.as_ref().is_some_and(|a| a.widevine_cdm.is_some());
+    let configured_helper = account
+        .as_ref()
+        .is_some_and(|a| a.widevine_helper.is_some());
+    let mut fault = None;
+    let cdm = match widevine::load_cdm(ctx) {
+        Ok(cdm) => Some(cdm),
+        Err(error) => {
+            if configured_cdm {
+                fault = Some(error);
+            }
+            None
+        }
+    };
+    let bridge = match widevine::load_helper_bridge(ctx) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            if configured_helper && fault.is_none() {
+                fault = Some(error);
+            }
+            None
+        }
+    };
+    if cdm.is_some() && bridge.is_some() {
+        bail!(
+            "this account has both a Widevine CDM (.wvd) and a Widevine helper configured \
+             — remove one with `account widevine remove`"
+        );
+    }
+    Ok(WidevineSource { cdm, bridge, fault })
+}
+
+/// `--license-only` probes the audio license, so it needs the audio artifact.
+/// With an audio-less `--kind` it would probe something the selection excludes;
+/// the user decides instead (as for `--decrypt`, AUD-212).
+fn check_license_only(license_only: bool, audio_selected: bool) -> Result<()> {
+    if license_only && !audio_selected {
+        bail!(
+            "--license-only probes the audio license, which --kind does not select; \
+             add `audio` to --kind, or drop --license-only"
+        );
+    }
+    Ok(())
+}
 
 /// Adds the item-source flags: the shared `--asin`/`--title` pair plus
 /// `--missing` (at least one required; `--missing` is exclusive).
@@ -1026,13 +1121,12 @@ fn overwrite_policy(
 
 /// Enforces the `--no-db-write` isolation promise for `--dir`: the target
 /// must not be the configured `download_dir` nor live inside it, so a
-/// quick-grab run can never touch the managed file tree. Runs before the
-/// target is created; a `download_dir` that does not resolve cannot
-/// collide.
+/// quick-grab run can never touch the managed file tree. Runs before
+/// anything is created, so both sides resolve through their longest existing
+/// ancestor: a `download_dir` that does not exist yet still counts, since
+/// the run (or the library it opens) may create it.
 fn ensure_outside_download_dir(dir: &Path, download_dir: &Path) -> Result<()> {
-    let Ok(managed) = download_dir.canonicalize() else {
-        return Ok(());
-    };
+    let managed = resolve_for_containment(download_dir)?;
     // `starts_with` compares whole components and matches the path itself,
     // so equality and any nesting depth are both caught.
     if resolve_for_containment(dir)?.starts_with(&managed) {
@@ -1219,11 +1313,14 @@ mod tests {
         assert!(ensure_outside_download_dir(&managed, &managed).is_err());
         assert!(ensure_outside_download_dir(&inside, &managed).is_err());
         assert!(ensure_outside_download_dir(&managed.join("not-yet-created"), &managed).is_err());
-        // A sibling passes (existing or not), as does a nonexistent
-        // download_dir (no collision possible).
+        // A sibling passes (existing or not).
         assert!(ensure_outside_download_dir(&sibling, &managed).is_ok());
         assert!(ensure_outside_download_dir(&tmp.path().join("nope"), &managed).is_ok());
-        assert!(ensure_outside_download_dir(&sibling, &tmp.path().join("missing")).is_ok());
+        // A download_dir that does not exist yet still counts: the run may
+        // create it, so a target inside it is rejected, a sibling is not.
+        let missing = tmp.path().join("missing");
+        assert!(ensure_outside_download_dir(&missing.join("grab"), &missing).is_err());
+        assert!(ensure_outside_download_dir(&sibling, &missing).is_ok());
     }
 
     #[test]
@@ -1310,6 +1407,17 @@ mod tests {
 
         // The flag still overrides a bundle that says no.
         assert!(resolve_decrypt(true, true, false).unwrap());
+    }
+
+    /// `--license-only` probes the audio license: with an audio-less `--kind`
+    /// there is nothing to probe, so the run is refused, naming the way out.
+    #[test]
+    fn license_only_needs_the_audio_artifact() {
+        assert!(check_license_only(true, true).is_ok());
+        assert!(check_license_only(false, false).is_ok());
+        let message = check_license_only(true, false).unwrap_err().to_string();
+        assert!(message.contains("--kind"), "{message}");
+        assert!(message.contains("audio"), "{message}");
     }
 
     /// `--decrypt` with an audio-less `--kind` asks to decrypt what the run

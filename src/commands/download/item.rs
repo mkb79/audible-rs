@@ -165,9 +165,14 @@ pub(super) async fn download_one(
     // AYCL/Plus title Audible now serves via Widevine only) falls back to it,
     // which is what makes the aaxc attempt below the detection for it.
     // `--fairplay` forces the FairPlay path for audio; it is mutually
-    // exclusive with `--widevine` and is never an automatic fallback.
-    let fairplay_audio = plan.fairplay;
-    let mut widevine_audio = !fairplay_audio && (plan.widevine || repair_widevine.is_some());
+    // exclusive with `--widevine` and is never an automatic fallback. The
+    // choice is shared with the `--license-only` probe (`route`), so the probe
+    // asks for what this download would ask for; only the repair of a
+    // recorded Widevine original is the download's own.
+    let first_path = route::AudioPath::first(plan.widevine, plan.fairplay);
+    let fairplay_audio = first_path == route::AudioPath::FairPlay;
+    let mut widevine_audio =
+        first_path == route::AudioPath::Widevine || (!fairplay_audio && repair_widevine.is_some());
 
     // A license only ever serves the aaxc audio download: PDFs load from the
     // companion-file URL without one (AUD-103), chapters and covers come from
@@ -220,13 +225,13 @@ pub(super) async fn download_one(
             // Widevine only): route audio through Widevine. This failure *is*
             // the detection — nothing else tells us a title is streaming-only.
             Err(error) if is_no_aaxc_asset(&error) => {
-                // Only claim the Widevine path when there is a CDM to walk it
-                // with. Without one the audio branch stops right below, naming
-                // the reason and the way out, so a line promising a path we are
-                // about to fail on would contradict the next one (AUD-215).
-                if plan.cdm.is_some() || plan.wv_bridge.is_some() {
-                    eprintln!("{asin}: no aaxc asset (Widevine only) — using the Widevine path");
-                }
+                // Without a Widevine key source this stops here, naming the
+                // reason and the way out; the note that the Widevine path is
+                // taken is printed only when it really is (AUD-215).
+                route::continue_after_no_aaxc_asset(
+                    asin,
+                    plan.cdm.is_some() || plan.wv_bridge.is_some(),
+                )?;
                 widevine_audio = true;
             }
             Err(error) => return Err(error),
@@ -283,12 +288,7 @@ pub(super) async fn download_one(
                 } else if let Some(bridge) = plan.wv_bridge {
                     widevine::WidevineKeys::Helper(bridge)
                 } else {
-                    anyhow::bail!(
-                        "this title is streaming-only and needs a Widevine key source — \
-                         configure a CDM with `account widevine fetch <URL>` or \
-                         `account widevine set <PATH>`, or a licensing helper with \
-                         `account widevine set --helper <COMMAND>`"
-                    );
+                    anyhow::bail!(route::STREAMING_ONLY_NEEDS_KEY_SOURCE);
                 };
                 // The grant's pdf_url (AUD-103 phase 1) is intentionally unused:
                 // PDFs load via the companion-file URL now (verified equivalent).

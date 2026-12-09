@@ -18,16 +18,23 @@
 //! * `result` holds what used to be the top-level payload (an array for
 //!   tables, an object for key-value views, a server response verbatim
 //!   for `api`); `null` on error — except where a command documents a
-//!   failure payload (`api` keeps the server's error body in `result`).
+//!   failure payload: `api` keeps the server's error body in `result`, and
+//!   `download --license-only` keeps the answers it got (a denial, or the
+//!   titles of a batch in which others failed). Both print it with the
+//!   error through `Ctx`, in the one envelope.
 //! * `warnings` is always present and empty when clean. Entries carry a
 //!   **stable `code`** (the machine contract — consumers match on it,
 //!   never on the message prose) and a human `message`. Raised via
 //!   `Ctx::warn`, which also mirrors the message to stderr.
 //! * `error` is `null` on success; on failure the dispatch boundary emits
-//!   the envelope with `error.message` set and `result: null` — exit codes
-//!   are unchanged (warnings → 0, error → 1). A run that succeeds without
-//!   printing a payload (mutations) still emits the envelope with
-//!   `result: null`, so **every** command answers `-o json`.
+//!   the envelope with `error.message` set and `result: null` — but only
+//!   when the run has printed no envelope yet. A command that prints a
+//!   payload and then fails must print it through `Ctx::print_with_error`,
+//!   or its one envelope reads `error: null` (the `download` batch table
+//!   still does, AUD-355). Exit codes are unchanged (warnings → 0,
+//!   error → 1). A run that succeeds without printing a payload
+//!   (mutations) still emits the envelope with `result: null`, so
+//!   **every** command answers `-o json`.
 //!
 //! The envelope exists **only here** — no command builds one by hand.
 //! Deliberate passthrough exceptions (raw stdout, no envelope; each marks
@@ -119,7 +126,7 @@ impl Output {
 /// The `result` value of the JSON envelope: what used to be the top-level
 /// payload (tables → arrays of objects keyed by the column names,
 /// key-value views → one object, raw JSON verbatim, text as a string).
-fn result_value(output: &Output) -> serde_json::Value {
+pub(crate) fn result_value(output: &Output) -> serde_json::Value {
     match output {
         Output::Table { columns, rows } => rows
             .iter()
@@ -263,6 +270,21 @@ mod tests {
         assert_eq!(value["warnings"], serde_json::json!([]));
         assert_eq!(value["result"][0]["name"], "alice-de");
         assert_eq!(value["result"][1]["marketplace"], "us");
+    }
+
+    /// A payload that comes with a failure (a batch in which some items
+    /// failed) shares the one envelope with the error, so a consumer sees
+    /// both: `error` set, the payload under `result`.
+    #[test]
+    fn a_failure_envelope_can_carry_the_payload() {
+        let rendered = envelope(
+            Some("1 of 2 item(s) failed"),
+            &[],
+            result_value(&sample_table()),
+        );
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["error"]["message"], "1 of 2 item(s) failed");
+        assert_eq!(value["result"][1]["name"], "alice-us");
     }
 
     /// Warnings reach the envelope as `{code, message}` — the code is the
