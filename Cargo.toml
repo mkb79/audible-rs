@@ -77,7 +77,8 @@ fd-lock = "4.0"
 indicatif = "0.18"
 console = "0.16"
 comfy-table = "8.0"
-dialoguer = { version = "0.12", features = ["editor"] }
+# Without `editor`: `prompt::edit_text` replaced `dialoguer::Editor` (AUD-358).
+dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 
 # Errors & logging
 anyhow = "1.0"
@@ -95,6 +96,9 @@ libc = "0.2"
 # Unpredictable 0700 temp dirs for `plugin add <https://…>` (AUD-220/B4):
 # a fixed name in world-writable /tmp was a pre-own/TOCTOU target.
 tempfile = "3"
+# Splits `$VISUAL`/`$EDITOR` into program and arguments the way the
+# replaced `dialoguer::Editor` did (AUD-358).
+shell-words = "1"
 
 # Global allocator (AUD-140): mimalloc neutralizes musl's slower default
 # malloc for the static Linux release binaries, and modestly speeds up the

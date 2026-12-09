@@ -847,8 +847,7 @@ async fn run_interactive(ctx: &Ctx, args: ApiArgs) -> Result<()> {
             .default(0)
             .interact_on(&term)?;
         let bytes = if source_idx == 0 {
-            dialoguer::Editor::new()
-                .edit("")?
+            crate::commands::prompt::edit_text("", ctx.output_format())?
                 .unwrap_or_default()
                 .into_bytes()
         } else {

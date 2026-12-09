@@ -150,6 +150,7 @@ fn edit(ctx: &Ctx) -> Result<()> {
 
     let status = std::process::Command::new(&editor)
         .arg(&tmp)
+        .stdout(crate::commands::prompt::editor_stdout(ctx.output_format()))
         .status()
         .with_context(|| format!("could not launch editor {editor:?}"))?;
     if !status.success() {
