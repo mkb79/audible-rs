@@ -154,7 +154,9 @@ impl Ctx {
     /// a normal empty result, which stay plain stderr hints (AUD-205).
     pub fn warn(&self, code: &'static str, message: impl Into<String>) {
         let message = message.into();
-        eprintln!("{message}");
+        // Best effort: a warning raised after a held payload must not panic
+        // the run away on a broken stderr (see `print_pending`).
+        output::note!("{message}");
         self.warnings
             .lock()
             .expect("warnings mutex")
@@ -199,6 +201,13 @@ impl Ctx {
         }
         let result = self.take_pending();
         self.emit_envelope(None, result);
+    }
+
+    /// The codes of the warnings recorded so far, for tests.
+    #[cfg(test)]
+    pub(crate) fn warning_codes(&self) -> Vec<&'static str> {
+        let warnings = self.warnings.lock().expect("warnings mutex");
+        warnings.iter().map(|warning| warning.code).collect()
     }
 
     /// The payload held by [`Ctx::print_pending`], or `null`.

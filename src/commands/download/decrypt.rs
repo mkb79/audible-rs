@@ -586,14 +586,28 @@ pub(super) async fn settle_decrypted(done: &Decrypted<'_>) -> Result<bool> {
         Err(error) => {
             // A source that is still there keeps its key and its record:
             // it stays usable, and the database keeps knowing it.
-            eprintln!(
-                "{asin}: could not remove {} ({error}) — keeping it with its key",
-                done.source.display()
+            ctx.warn(
+                "delete_failed",
+                format!(
+                    "{asin}: could not remove {} ({error}) — keeping it with its key",
+                    done.source.display()
+                ),
             );
             return Ok(false);
         }
     }
-    let _ = tokio::fs::remove_file(done.sidecar).await;
+    // The key of a source that is gone: a leftover is named, not hidden.
+    match tokio::fs::remove_file(done.sidecar).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => ctx.warn(
+            "delete_failed",
+            format!(
+                "{asin}: could not remove the key {} ({error})",
+                done.sidecar.display()
+            ),
+        ),
+    }
     // Drop the now-obsolete (audio, original) record so the DB keeps no
     // ghost path (reorganize never tries to move a deleted source); the
     // decrypted row marks the item as downloaded.
