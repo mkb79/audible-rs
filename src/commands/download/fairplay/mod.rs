@@ -351,16 +351,9 @@ async fn decrypt_to_m4b(
         .with_context(|| format!("reading the audio track of {}", enc.display()))?;
     let out = enc.with_extension("m4b");
     eprintln!("decrypting {} with {} …", enc.display(), tool.label());
-    super::decrypt::run_cenc(
-        tool,
-        enc,
-        &hex::encode(kid),
-        &hex::encode(key),
-        &out,
-        format,
-    )
-    .await
-    .with_context(|| format!("decrypting {}", enc.display()))?;
+    super::decrypt::run_cenc(tool, enc, &hex::encode(kid), &hex::encode(key), &out)
+        .await
+        .with_context(|| format!("decrypting {}", enc.display()))?;
     let source_removed = super::decrypt::settle_decrypted(&super::decrypt::Decrypted {
         ctx,
         marketplace,
@@ -460,58 +453,6 @@ pub(super) async fn decrypt_recorded(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A spatial file's format label may vary. Use the actual EC-3 sample
-    /// entry to select the MP4 muxer while retaining the `.m4b` filename.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn ec3_m4b_with_unrecognized_format_uses_mp4_muxer() {
-        use cenc::fixtures::{audio_entry_with_original_format, init_segment, trak};
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = Ctx::with_dir(dir.path().to_path_buf(), Default::default()).unwrap();
-        let enc = dir.path().join("Book.fpcenc");
-        let fpkey_path = dir.path().join("Book.fpkey");
-        let file = init_segment(&[trak(b"soun", &[audio_entry_with_original_format(b"ec-3")])]);
-        std::fs::write(&enc, file).unwrap();
-        let script = dir.path().join("fake-ffmpeg");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-previous=
-muxer=default
-for arg; do
-    if [ "$previous" = "-f" ] && [ "$arg" = "mp4" ]; then muxer=mp4; fi
-    previous="$arg"
-    last="$arg"
-done
-case "$last" in *.decrypting.m4b) ;; *) exit 1 ;; esac
-printf '%s' "$muxer" > "$last"
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (out, removed) = decrypt_to_m4b(
-            &ctx,
-            "us",
-            &Tool::Ffmpeg(script),
-            "B0EXAMPLE1",
-            &enc,
-            &fpkey_path,
-            &[0u8; 16],
-            "ATMOS_UNKNOWN",
-            "fairplay-spatial",
-            true,
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out, enc.with_extension("m4b"));
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "mp4");
-        assert!(!removed);
-        assert!(enc.exists());
-    }
 
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {

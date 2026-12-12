@@ -580,9 +580,10 @@ async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> 
         return Ok(None);
     }
     // Next to the encrypted file: the name the planned path gives
-    // (`<base>.<format>.<ext>`). Existing decrypted records, including an
-    // EC-3 `.mp4` from an earlier version, still skip unless forced.
-    let out = job.enc.with_extension(decrypted_ext(format));
+    // (`<base>.<format>.m4b`), whatever the codec, and the place of an
+    // earlier output when a recorded original is worked on again. (Earlier
+    // versions wrote E-AC-3 to `.mp4`; a forced run leaves that file.)
+    let out = job.enc.with_extension("m4b");
     let kid = hex::encode(job.key.kid);
     let key_hex = hex::encode(&*job.key.key);
     eprintln!(
@@ -590,7 +591,7 @@ async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> 
         job.enc.display(),
         job.tool.label()
     );
-    super::decrypt::run_cenc(job.tool, job.enc, &kid, &key_hex, &out, format)
+    super::decrypt::run_cenc(job.tool, job.enc, &kid, &key_hex, &out)
         .await
         .with_context(|| format!("decrypting {}", job.enc.display()))?;
     let source_removed = super::decrypt::settle_decrypted(&super::decrypt::Decrypted {
@@ -916,22 +917,6 @@ pub(super) async fn download_audio_widevine(
     )
     .await?;
     Ok((written, pdf_url))
-}
-
-/// The playable-file extension for a Widevine download, from its content
-/// format: the AAC family (`AAC_…`, `XHE_…`) and Dolby EC-3 (including
-/// Atmos) → `.m4b` (the audiobook convention); other formats → `.mp4`.
-/// Decided from the recorded format, not the MPD's codec, so the same
-/// rule applies to a later decrypt of a recorded original.
-fn decrypted_ext(content_format: &str) -> &'static str {
-    if content_format.starts_with("AAC_")
-        || content_format.starts_with("XHE_")
-        || super::decrypt::is_ec3_format(content_format)
-    {
-        "m4b"
-    } else {
-        "mp4"
-    }
 }
 
 /// Fetches a signed MPD/text URL with the player UA (no auth, no compression —
@@ -1812,125 +1797,6 @@ mod tests {
         assert!(error.to_string().contains("URL expired"), "{error}");
         assert!(!error.to_string().contains(&token), "{error}");
         assert!(scenario.ranges().await.is_empty());
-    }
-
-    #[test]
-    fn decrypted_ext_by_content_format() {
-        for (format, ext) in [
-            ("AAC_44_128", "m4b"),  // AAC-LC
-            ("XHE_44_137", "m4b"),  // xHE-AAC
-            ("EC3_48_768", "m4b"),  // E-AC-3 JOC
-            ("EC3", "m4b"),         // same codec, no format suffix
-            ("EC30_48_768", "mp4"), // not EC-3
-            ("AC4_48_326", "mp4"),  // AC-4
-            ("AUD_44_128", "mp4"),  // a codec the MPD did not name
-        ] {
-            assert_eq!(decrypted_ext(format), ext, "{format}");
-        }
-    }
-
-    /// The filename convention does not invalidate an existing EC-3 record.
-    /// A forced decrypt updates the same record to the new `.m4b` path and
-    /// leaves the old `.mp4` on disk, untracked (hence visible to orphans).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn legacy_ec3_mp4_record_skips_until_forced() {
-        use crate::commands::{Command as _, account::AccountCommand};
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir(&config_dir).unwrap();
-        let legacy = dir.path().join("legacy.json");
-        std::fs::write(
-            &legacy,
-            include_bytes!("../../../../tests/fixtures/legacy_plain.json"),
-        )
-        .unwrap();
-        let import_ctx = Ctx::with_dir(config_dir.clone(), Default::default()).unwrap();
-        let matches = AccountCommand
-            .clap()
-            .try_get_matches_from([
-                "account",
-                "import",
-                legacy.to_str().unwrap(),
-                "--name",
-                "fixture",
-                "--plain",
-            ])
-            .unwrap();
-        AccountCommand.run(&import_ctx, &matches).await.unwrap();
-        let mut config = crate::config::Config::load(&config_dir.join("config.toml")).unwrap();
-        config.db.dir = Some(dir.path().join("db"));
-        let ctx = Ctx::with_config(config_dir, config, Default::default());
-
-        let enc = dir.path().join("Book.EC3_48_768.cenc");
-        let wvkey = enc.with_extension("wvkey");
-        let old = enc.with_extension("mp4");
-        let out = enc.with_extension("m4b");
-        let tool_path = dir.path().join("tool");
-        // No DRM or media processing: this stand-in just emits a dummy file.
-        std::fs::write(
-            &tool_path,
-            "#!/bin/sh\nfor last; do :; done\nprintf '%s' 'new audio' > \"$last\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let tool = Tool::Ffmpeg(tool_path);
-        std::fs::write(&enc, b"synthetic source").unwrap();
-        std::fs::write(&old, b"old audio").unwrap();
-
-        let key = key(KID_B, 0x0B);
-        let job = PairDecrypt {
-            ctx: &ctx,
-            marketplace: "de",
-            asin: "B0EXAMPLE1",
-            tool: &tool,
-            enc: &enc,
-            wvkey: &wvkey,
-            key: &key,
-            format: "EC3_48_768",
-            request_kind: "widevine-aac-high",
-            keep_source: true,
-            force: false,
-            no_db_write: false,
-        };
-        super::super::item::record_download(
-            &ctx,
-            job.marketplace,
-            job.asin,
-            None,
-            "audio",
-            job.format,
-            "decrypted",
-            job.request_kind,
-            &old,
-            Some(9),
-            false,
-        )
-        .await
-        .unwrap();
-        let db = ctx.open_library_db().await.unwrap();
-
-        assert_eq!(decrypt_pair(&job).await.unwrap(), None);
-        assert!(!out.exists());
-        assert_eq!(
-            db.download_entries().await.unwrap()[0].file_path,
-            old.to_str().unwrap()
-        );
-
-        let forced = PairDecrypt { force: true, ..job };
-        assert_eq!(
-            decrypt_pair(&forced).await.unwrap(),
-            Some((out.clone(), false))
-        );
-        assert_eq!(std::fs::read(&out).unwrap(), b"new audio");
-        assert_eq!(std::fs::read(&old).unwrap(), b"old audio");
-        let entries = db.download_entries().await.unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].file_path, out.to_str().unwrap());
-        assert_eq!(entries[0].content_format, forced.format);
-        assert_eq!(entries[0].variant, "decrypted");
     }
 
     #[test]

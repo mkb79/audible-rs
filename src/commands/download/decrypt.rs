@@ -239,22 +239,6 @@ fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     redacted
 }
 
-/// Recognizes the recorded E-AC-3 format, including the short FairPlay label.
-pub(super) fn is_ec3_format(format: &str) -> bool {
-    format == "EC3" || format.starts_with("EC3_")
-}
-
-/// E-AC-3 is supported by the MP4 muxer but not the iPod muxer that ffmpeg
-/// infers from `.m4b`. Prefer the actual audio codec over the format label;
-/// the latter is only a fallback when the original-format metadata is absent
-/// or cannot be read.
-fn needs_mp4_muxer(input: &Path, content_format: &str) -> bool {
-    match crate::widevine::cenc::file_audio_original_format(input) {
-        Some(codec) => &codec == b"ec-3",
-        None => is_ec3_format(content_format),
-    }
-}
-
 /// Decrypts a CENC-encrypted MP4 (`input`) to `out` (lossless) using the
 /// Widevine content `kid`/`key` (both 32-hex-char / 16 bytes). The output is
 /// written moov-first (faststart), as in [`run`], and replaces an existing
@@ -266,7 +250,6 @@ pub(super) async fn run_cenc(
     kid: &str,
     key: &str,
     out: &Path,
-    content_format: &str,
 ) -> Result<()> {
     execute(tool, out, &[key], |staged| match tool {
         Tool::Aaxclean(path) => {
@@ -298,11 +281,12 @@ pub(super) async fn run_cenc(
                 .arg("-map_metadata")
                 .arg("0")
                 .arg("-movflags")
-                .arg("+faststart");
-            if needs_mp4_muxer(input, content_format) {
-                cmd.args(["-f", "mp4"]);
-            }
-            cmd.arg(staged);
+                .arg("+faststart")
+                // From `.m4b` ffmpeg infers its `ipod` muxer, which rejects
+                // E-AC-3. The `mp4` muxer takes AAC and E-AC-3 alike; the
+                // brand keeps the file marked as an audiobook.
+                .args(["-f", "mp4", "-brand", "M4B "])
+                .arg(staged);
             cmd
         }
     })
@@ -983,82 +967,27 @@ mod tests {
         path
     }
 
-    #[test]
-    fn ec3_format_labels() {
-        for (format, expected) in [
-            ("EC3", true),
-            ("EC3_48_768", true),
-            ("EC30", false),
-            ("AAC_44_128", false),
-            ("XHE_44_137", false),
-            ("AC4_48_326", false),
-            ("ATMOS", false),
-        ] {
-            assert_eq!(is_ec3_format(format), expected, "{format}");
-        }
-    }
-
-    /// Capture only the output muxer choice (not the rest of the arguments)
-    /// using a fake tool, so this test needs neither ffmpeg nor real media.
+    /// ffmpeg must not infer the muxer from `.m4b`: the `ipod` one it would
+    /// pick rejects E-AC-3.
     #[cfg(unix)]
     #[tokio::test]
-    async fn cenc_ffmpeg_selects_the_mp4_muxer_only_for_ec3() {
-        use crate::widevine::cenc::fixtures::{
-            audio_entry_with_original_format, init_segment, trak,
-        };
-
+    async fn cenc_ffmpeg_names_the_mp4_muxer() {
         let dir = tempfile::tempdir().unwrap();
-        let script = tool_script(
-            dir.path(),
-            "muxer",
-            r#"muxer=default
-previous=
-for arg; do
-    if [ "$previous" = "-f" ] && [ "$arg" = "mp4" ]; then muxer=mp4; fi
-    previous="$arg"
-done
-case "$last" in *.decrypting.m4b) ;; *) exit 1 ;; esac
-printf '%s' "$muxer" > "$last""#,
-        );
-        let ffmpeg = Tool::Ffmpeg(script.clone());
-        let aaxclean = Tool::Aaxclean(script);
-        let input = dir.path().join("Book.source");
+        let script = tool_script(dir.path(), "args", r#"printf '%s\n' "$@" > "$last""#);
+        let input = dir.path().join("Book.cenc");
         let out = dir.path().join("Book.m4b");
-        // Throwaway placeholders: the fake tool only examines the muxer.
-        let (first, second) = ("00".repeat(16), "11".repeat(16));
-        for (codec, label, expected) in [
-            (Some(b"ec-3"), "EC3_48_768", "mp4"),
-            (Some(b"ec-3"), "ATMOS", "mp4"),
-            (Some(b"ec-3"), "AAC_44_128", "mp4"),
-            (Some(b"mp4a"), "AAC_44_128", "default"),
-            (Some(b"mp4a"), "XHE_44_137", "default"),
-            (Some(b"mp4a"), "EC3", "default"),
-            (Some(b"ac-4"), "AC4_48_326", "default"),
-            (None, "EC3", "mp4"),
-            (None, "EC3_48_768", "mp4"),
-            (None, "AAC_44_128", "default"),
-            (None, "ATMOS", "default"),
-        ] {
-            let bytes = match codec {
-                Some(codec) => {
-                    init_segment(&[trak(b"soun", &[audio_entry_with_original_format(codec)])])
-                }
-                None => Vec::new(),
-            };
-            std::fs::write(&input, bytes).unwrap();
-            run_cenc(&ffmpeg, &input, &first, &second, &out, label)
-                .await
-                .unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&out).unwrap(),
-                expected,
-                "{label} {codec:?}"
-            );
-            run_cenc(&aaxclean, &input, &first, &second, &out, label)
-                .await
-                .unwrap();
-            assert_eq!(std::fs::read_to_string(&out).unwrap(), "default");
-        }
+        let (kid, key) = ("00".repeat(16), "11".repeat(16));
+        run_cenc(&Tool::Ffmpeg(script), &input, &kid, &key, &out)
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(&out).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let (staged, options) = args.split_last().unwrap();
+        assert!(staged.ends_with(".decrypting.m4b"), "{staged}");
+        assert!(
+            options.ends_with(&["-f", "mp4", "-brand", "M4B "]),
+            "{options:?}"
+        );
     }
 
     /// A decrypt writes next to its output and replaces it only on
@@ -1084,7 +1013,7 @@ printf '%s' "$muxer" > "$last""#,
                 let (input, out, first, second) = (&input, &out, &first, &second);
                 async move {
                     if cenc {
-                        run_cenc(tool, input, first, second, out, "EC3").await
+                        run_cenc(tool, input, first, second, out).await
                     } else {
                         run(tool, input, first, second, out).await
                     }
@@ -1122,7 +1051,7 @@ printf '%s' "$muxer" > "$last""#,
         let kid = "99".repeat(16);
 
         let aaxc = run(&echoing, &input, &key, &iv, &out).await.unwrap_err();
-        let cenc = run_cenc(&echoing, &input, &kid, &key, &out, "AAC_44_128")
+        let cenc = run_cenc(&echoing, &input, &kid, &key, &out)
             .await
             .unwrap_err();
         for error in [aaxc, cenc] {
