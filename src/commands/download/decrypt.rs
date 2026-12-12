@@ -282,6 +282,10 @@ pub(super) async fn run_cenc(
                 .arg("0")
                 .arg("-movflags")
                 .arg("+faststart")
+                // From `.m4b` ffmpeg infers its `ipod` muxer, which rejects
+                // E-AC-3. The `mp4` muxer takes AAC and E-AC-3 alike; the
+                // brand keeps the file marked as an audiobook.
+                .args(["-f", "mp4", "-brand", "M4B "])
                 .arg(staged);
             cmd
         }
@@ -961,6 +965,29 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\nfor last; do :; done\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// ffmpeg must not infer the muxer from `.m4b`: the `ipod` one it would
+    /// pick rejects E-AC-3.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cenc_ffmpeg_names_the_mp4_muxer() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = tool_script(dir.path(), "args", r#"printf '%s\n' "$@" > "$last""#);
+        let input = dir.path().join("Book.cenc");
+        let out = dir.path().join("Book.m4b");
+        let (kid, key) = ("00".repeat(16), "11".repeat(16));
+        run_cenc(&Tool::Ffmpeg(script), &input, &kid, &key, &out)
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(&out).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let (staged, options) = args.split_last().unwrap();
+        assert!(staged.ends_with(".decrypting.m4b"), "{staged}");
+        assert!(
+            options.ends_with(&["-f", "mp4", "-brand", "M4B "]),
+            "{options:?}"
+        );
     }
 
     /// A decrypt writes next to its output and replaces it only on

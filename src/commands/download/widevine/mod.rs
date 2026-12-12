@@ -580,9 +580,10 @@ async fn decrypt_pair(job: &PairDecrypt<'_>) -> Result<Option<(PathBuf, bool)>> 
         return Ok(None);
     }
     // Next to the encrypted file: the name the planned path gives
-    // (`<base>.<format>.<ext>`), and the place of an earlier output when a
-    // recorded original is worked on again.
-    let out = job.enc.with_extension(decrypted_ext(format));
+    // (`<base>.<format>.m4b`), whatever the codec, and the place of an
+    // earlier output when a recorded original is worked on again. (Earlier
+    // versions wrote E-AC-3 to `.mp4`; a forced run leaves that file.)
+    let out = job.enc.with_extension("m4b");
     let kid = hex::encode(job.key.kid);
     let key_hex = hex::encode(&*job.key.key);
     eprintln!(
@@ -916,19 +917,6 @@ pub(super) async fn download_audio_widevine(
     )
     .await?;
     Ok((written, pdf_url))
-}
-
-/// The playable-file extension for a Widevine download, from its content
-/// format: the AAC family (`AAC_…`, `XHE_…`) → `.m4b` (the audiobook
-/// convention); everything else — the Dolby codecs, unreachable without L1
-/// — → `.mp4`. Decided from the recorded format, not the MPD's codec, so a
-/// later decrypt of a recorded original writes to the same place.
-fn decrypted_ext(content_format: &str) -> &'static str {
-    if content_format.starts_with("AAC_") || content_format.starts_with("XHE_") {
-        "m4b"
-    } else {
-        "mp4"
-    }
 }
 
 /// Fetches a signed MPD/text URL with the player UA (no auth, no compression —
@@ -1809,19 +1797,6 @@ mod tests {
         assert!(error.to_string().contains("URL expired"), "{error}");
         assert!(!error.to_string().contains(&token), "{error}");
         assert!(scenario.ranges().await.is_empty());
-    }
-
-    #[test]
-    fn decrypted_ext_by_content_format() {
-        for (format, ext) in [
-            ("AAC_44_128", "m4b"), // AAC-LC
-            ("XHE_44_137", "m4b"), // xHE-AAC
-            ("EC3_48_768", "mp4"), // E-AC-3 JOC
-            ("AC4_48_326", "mp4"), // AC-4
-            ("AUD_44_128", "mp4"), // a codec the MPD did not name
-        ] {
-            assert_eq!(decrypted_ext(format), ext, "{format}");
-        }
     }
 
     #[test]
