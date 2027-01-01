@@ -271,7 +271,7 @@ jobs:
 
       # Signature verification (minisign) is added later — see AUD-141.
       - name: Publish release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.prepare.outputs.tag || github.ref_name }}
           prerelease: ${{ steps.rel.outputs.prerelease }}
